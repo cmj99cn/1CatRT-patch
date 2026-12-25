@@ -23,8 +23,8 @@ const MIDDLE_SAMPLE_COUNT: u64 = 8;
 const MIDDLE_WINDOW_BYTES: u64 = 64 * 1024;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Backend C ABI version; mirrors `ONECAT_ABI_VERSION` in `crates/onecat-sys/src/ffi.rs:8`
-/// (onecat-kv has no dependency on onecat-sys).
+/// Backend C ABI version; mirrors `ONECAT_ABI_VERSION` in the sys crate's `ffi.rs`
+/// (onecat-kv has no dependency on that crate, per the strict crate DAG gate).
 const BACKEND_ABI_VERSION: u32 = 20302;
 
 /// Self-contained 128-bit FNV-1a hasher.

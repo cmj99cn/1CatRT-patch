@@ -209,6 +209,32 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
+            WorkerCmd::PersistSave(job) => {
+                let res = (|| -> Result<WorkerResult> {
+                    let st = active
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("rank {} worker is sleeping", ctx.rank))?;
+                    let stream =
+                        select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                    let _ = st.overlap.drain_streams(stream);
+                    if let Some(ref hc) = st.hicache_host {
+                        hc.sync_stream()?;
+                    }
+                    let mut src = super::persist::GpuRankPersistSource::new(
+                        &ctx.sess,
+                        st.runner.as_ref(),
+                        st.hicache_host.as_ref(),
+                        job.kv_bytes_per_block as usize,
+                        job.state_bytes_per_slot as usize,
+                    )?;
+                    let (written, skipped) =
+                        super::persist::run_rank_save(&job, ctx.rank as u32, &mut src)?;
+                    Ok(WorkerResult::PersistSaved { written, skipped })
+                })();
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
             WorkerCmd::Wake => {
                 step_io::clear_active_decode_ring();
                 active = None;

@@ -54,12 +54,14 @@ fn should_clear_gdn_buf_on_evict(prev_hash: Option<u64>, new_hash: u64) -> bool 
 
 /// Per-rank pinned CPU host slab & dedicated async DMA stream for L2 HiCache KV/GDN offloading.
 pub(super) struct RankHiCacheHost {
-    kv_slab: PinnedBuf<u8>,
-    kv_block_bytes: usize,
+    // Persist (engine::persist) reads L2 slot bytes straight from the pinned slab: widening
+    // these three fields lets the SAVEALL copy helpers live with the rest of persist.
+    pub(super) kv_slab: PinnedBuf<u8>,
+    pub(super) kv_block_bytes: usize,
     max_slots: usize,
     gdn_slot_bytes: usize,
     slot_hashes: HashMap<usize, u64>,
-    gdn_bufs: HashMap<usize, PinnedBuf<u8>>,
+    pub(super) gdn_bufs: HashMap<usize, PinnedBuf<u8>>,
     gdn_free_bufs: Vec<PinnedBuf<u8>>,
     dma_stream: Stream,
     compute_ready_ev: Event,

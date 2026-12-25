@@ -10,6 +10,7 @@ mod detokenizer;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
+mod persist_snapshot;
 mod policy;
 pub(crate) mod prefix;
 mod spec_cost;
@@ -43,10 +44,12 @@ pub use self::pd_handoff::{
     PdActivateDecodeSpec, PdDecodeReservation, PdDecodeReserveSpec, PdNewlyHeld, PdPrefillReady,
     PdReserveOutcome,
 };
+pub use self::persist_snapshot::{AdaptiveCounters, AdaptivePrice, AdaptiveShape, PersistSnapshot};
 pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+pub(crate) use self::spec_cost::MAX_K;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
 pub type TempEmbedAlloc = (u64, i32, Vec<i32>, Vec<i32>, Vec<HiCacheEvictOp>);
@@ -234,6 +237,10 @@ pub struct StepCommitStats {
 pub struct ContinuousScheduler {
     pub(super) kv_pool: PagedKvPool,
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
+    /// Serialized host bytes per physical KV block (persist payload layout).
+    pub(super) kv_host_bytes_per_block: usize,
+    /// Serialized host bytes per GDN state slot (persist payload layout; `0` without hybrid cache).
+    pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) free_gdn_slots: VecDeque<i32>,
     pub(super) pending_released_gdn_slots: Vec<i32>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
@@ -307,6 +314,8 @@ impl ContinuousScheduler {
         Self {
             kv_pool,
             hybrid_cache: None,
+            kv_host_bytes_per_block: 0,
+            gdn_host_bytes_per_slot: 0,
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
             pending_hicache_prefetch: Vec::new(),

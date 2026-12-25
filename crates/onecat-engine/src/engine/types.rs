@@ -24,11 +24,15 @@ use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use onecat_kv::persist::SkipReason;
+
 use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::{
     ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PenaltyHistoryCsr,
     SchedulerMetricsSnapshot,
 };
+
+use super::persist::{PersistSaveJob, PersistSaveReport, PersistSaveRequest};
 
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
@@ -195,6 +199,8 @@ impl SchedulerRebuildConfig {
         if let Some(ref lane_plan) = self.prefill_lane {
             scheduler = scheduler.with_prefill_lane(lane_plan.clone());
         }
+        scheduler.kv_host_bytes_per_block = kv_host_bytes_per_block;
+        scheduler.gdn_host_bytes_per_slot = gdn_host_bytes_per_slot;
         scheduler
     }
 }
@@ -274,6 +280,9 @@ pub(super) enum WorkerCmd {
     },
     Sleep,
     Wake,
+    /// Saves the prefix-cache tiers to disk (L1/GDN via the existing D2H evict routines through
+    /// one reusable pinned staging buffer; L2 via host memcpy), one entry file per rank.
+    PersistSave(Arc<PersistSaveJob>),
     Shutdown,
 }
 
@@ -300,6 +309,11 @@ pub(super) enum WorkerResult {
         remaining_vram_bytes: u64,
     },
     Woken(Box<RankInitReport>),
+    /// Per-rank SAVEALL outcome: `(terminal_hash, file_bytes)` written and per-entry skips.
+    PersistSaved {
+        written: Vec<(u64, u64)>,
+        skipped: Vec<(u64, SkipReason)>,
+    },
 }
 
 /// Per-rank async D2H stream, hardware events & ping-pong token ring for `OverlapScheduler v2`.
@@ -482,6 +496,12 @@ pub(crate) enum ControlCmd {
     },
     Wake {
         reply_tx: std_mpsc::Sender<Result<WakeReport>>,
+    },
+    /// Prefix-cache SAVEALL: drains in-flight work, then saves every rank's entry files and
+    /// commits `index.bin` LAST before replying.
+    PersistSave {
+        request: Box<PersistSaveRequest>,
+        reply_tx: std_mpsc::Sender<Result<PersistSaveReport>>,
     },
     Embed {
         token_seqs: Vec<Vec<i32>>,

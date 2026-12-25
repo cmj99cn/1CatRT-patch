@@ -17,6 +17,7 @@ use crate::scheduler::{ContinuousScheduler, ScheduledStep};
 
 use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
 use super::lane_worker::LaneWorkerPool;
+use super::single_node_persist::{PendingPersist, drain_persist_pending};
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
     SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
@@ -134,11 +135,15 @@ pub(super) struct PendingEmbed {
 pub(super) struct PendingControls {
     pub(super) sleep: Option<PendingSleep>,
     pub(super) embeds: VecDeque<PendingEmbed>,
+    pub(super) persist: Option<PendingPersist>,
 }
 
 impl Drop for PendingControls {
     fn drop(&mut self) {
         if let Some((_, reply_tx)) = self.sleep.take() {
+            let _ = reply_tx.send(Err(anyhow::anyhow!("engine shut down")));
+        }
+        if let Some((_, reply_tx)) = self.persist.take() {
             let _ = reply_tx.send(Err(anyhow::anyhow!("engine shut down")));
         }
         while let Some(embed) = self.embeds.pop_front() {
@@ -202,6 +207,9 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         ControlCmd::Wake { reply_tx } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
+        ControlCmd::PersistSave { reply_tx, .. } => {
+            let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
+        }
         ControlCmd::Embed { reply_tx, .. } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
@@ -238,6 +246,13 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                     sleeping: false,
                     wake_s: 0.0,
                 }));
+            }
+            ControlCmd::PersistSave { request, reply_tx } => {
+                if let Some((_, old_tx)) = pending.persist.replace((request, reply_tx)) {
+                    let _ = old_tx.send(Err(anyhow::anyhow!(
+                        "superseded by newer persist save request"
+                    )));
+                }
             }
             ControlCmd::Embed {
                 token_seqs,
@@ -630,6 +645,11 @@ pub(super) fn run_sleeping_iteration(
                 let rem = shared.last_remaining_vram_bytes.load(Ordering::Acquire);
                 let _ = reply_tx.send(Ok(sleep_report(freed, rem)));
             }
+            ControlCmd::PersistSave { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(anyhow::anyhow!(
+                    "engine is currently sleeping (GPU weights released)"
+                )));
+            }
             ControlCmd::Embed { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(anyhow::anyhow!(
                     "engine is currently sleeping (GPU weights released)"
@@ -691,6 +711,16 @@ pub(super) fn process_awake_controls(
             let _ = embed_req.reply_tx.send(res);
             metrics.dirty = true;
         }
+    }
+
+    if drain_persist_pending(
+        shared,
+        scheduler,
+        pending_controls,
+        worker_txs,
+        worker_done_rxs,
+    ) {
+        return true;
     }
 
     if let Some((deadline, _)) = pending_controls.sleep.as_ref() {

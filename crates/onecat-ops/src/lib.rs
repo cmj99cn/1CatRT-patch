@@ -22,7 +22,7 @@ pub mod tensor;
 pub mod vision;
 
 pub use comm::{DirectPushMailbox, P2pLlHandle};
-pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
+pub use host::{HostMutPtr, HostPtr, MmapReadOnly, available_disk_bytes};
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
 

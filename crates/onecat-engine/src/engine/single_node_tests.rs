@@ -136,10 +136,6 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
             let mut step_num = 0i32;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Adapter(_)
-                    | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
                         if done_tx
@@ -228,6 +224,9 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                             break;
                         }
                     }
+                    // Anything beyond the sleep/wake/shutdown/step trio (Adapter, lanes,
+                    // PersistSave, …) must never reach these fakes.
+                    _ => unreachable!(),
                 }
             }
         }));
@@ -313,10 +312,6 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
             let mut step_num = 0i32;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Adapter(_)
-                    | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
                         loaded.store(false, Ordering::SeqCst);
@@ -385,6 +380,9 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                     WorkerCmd::EmbedChunk { .. } => {
                         let _ = done_tx.send(Ok(WorkerResult::EmbedHidden(None)));
                     }
+                    // Anything beyond the sleep/wake/shutdown/step trio (Adapter, lanes,
+                    // PersistSave, …) must never reach these fakes.
+                    _ => unreachable!(),
                 }
             }
         }));

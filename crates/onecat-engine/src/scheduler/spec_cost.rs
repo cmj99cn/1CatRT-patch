@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use super::persist_snapshot::{AdaptiveCounters, AdaptivePrice, AdaptiveShape};
 use super::{ContinuousScheduler, ScheduledMtpRound};
 
-pub(super) const MAX_K: usize = 7;
+pub(crate) const MAX_K: usize = 7;
 /// Concurrency threshold where narrower tiers are probed after `HIGH_CONCURRENCY_FULL_SAMPLES`
 /// whenever observed acceptance leaves room for a narrower tier to win (`< 68%` full yield).
 const HIGH_CONCURRENCY_PROBE_ROWS: usize = 8;
@@ -69,6 +70,33 @@ pub(super) struct RoundCosts {
 }
 
 impl RoundCosts {
+    /// Exports the full adaptive-spec cost state for persistence (spec §7). `cells` is emitted in
+    /// a deterministic `(rows, context_log2, logits)` order so round-trips are bit-stable.
+    pub(super) fn snapshot(&self) -> AdaptiveCounters {
+        let mut cells: Vec<(AdaptiveShape, [AdaptivePrice; MAX_K + 1])> = self
+            .cells
+            .iter()
+            .map(|(shape, prices)| {
+                let shape = AdaptiveShape {
+                    rows: shape.rows,
+                    context_log2: shape.context,
+                    logits: shape.logits,
+                };
+                let prices = std::array::from_fn(|k| AdaptivePrice {
+                    seconds: prices[k].seconds,
+                    samples: prices[k].samples,
+                });
+                (shape, prices)
+            })
+            .collect();
+        cells.sort_unstable_by_key(|(shape, _)| *shape);
+        AdaptiveCounters {
+            overrides: self.overrides,
+            samples: self.samples,
+            cells,
+        }
+    }
+
     pub(super) fn observe(&mut self, shape: Shape, k: usize, seconds: f64) {
         if !(1..=MAX_K).contains(&k) || !seconds.is_finite() || seconds <= 0.0 {
             return;

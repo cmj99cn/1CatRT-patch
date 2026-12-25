@@ -6,6 +6,8 @@ mod lane_boot;
 mod lane_worker;
 mod lora;
 mod pd_api;
+pub mod persist;
+mod persist_fingerprint;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
@@ -15,6 +17,7 @@ pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
+mod single_node_persist;
 pub mod telemetry;
 pub(crate) mod types;
 
@@ -41,6 +44,9 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 
 use self::pd_api::intersect_captured_spec_ks;
+pub use self::persist::{
+    PersistSaveReport, SpaceProbe, SystemSpaceProbe, read_adaptive, write_adaptive,
+};
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
@@ -58,6 +64,9 @@ pub use self::types::{EngineStats, SleepReport, SleepState, WakeReport};
 pub(crate) use self::submit::build_ngram_seed_step;
 
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Extra caller-side wait beyond `save_timeout_secs` so the coordinator's own deadline (drain +
+/// per-rank replies) always trips and reports first; this is only a hang backstop.
+const ENGINE_SAVE_CALLER_GRACE: Duration = Duration::from_secs(2);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
 /// Own TP threads during all fallible boot operations. On failure the CUDA resources
@@ -699,6 +708,44 @@ impl OnecatEngine {
         reply_rx
             .recv()
             .context("scheduler coordinator stopped while waking from sleep")?
+    }
+
+    /// Saves every prefix-cache tier (L1 GPU blocks, GPU GDN checkpoints, L2 host HiCache) plus
+    /// the adaptive-spec counters to `config.persist.dir` and commits `index.bin` LAST (spec §5).
+    /// Waits for in-flight requests to drain, then dispatches per-rank SAVEALL workers.
+    /// Disabled configs (or a dead engine) return before touching the filesystem.
+    pub fn persist_save_all(&self) -> Result<PersistSaveReport> {
+        let Some(dir) = self.config.persist.dir.as_deref() else {
+            return Ok(PersistSaveReport::default());
+        };
+        if !self.is_alive() {
+            bail!("engine is unavailable");
+        }
+        let _guard = self.shared.lifecycle_lock.lock();
+        if self.is_sleeping() {
+            bail!("engine is currently sleeping (GPU weights released)");
+        }
+        if self.config.pp_size > 1 {
+            bail!(
+                "prefix-cache persistence is only supported in single-node TP mode (pp_size == 1)"
+            );
+        }
+        onecat_kv::persist::format::validate_persist_dir(dir)?;
+        let timeout = Duration::from_secs(self.config.persist.save_timeout_secs.max(1));
+        let request =
+            persist_fingerprint::build_persist_save_request(&self.config, &self.plan, timeout)?;
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        self.shared.push_control_cmd(ControlCmd::PersistSave {
+            request: Box::new(request),
+            reply_tx,
+        })?;
+        match reply_rx.recv_timeout(timeout + ENGINE_SAVE_CALLER_GRACE) {
+            Ok(reply) => reply,
+            Err(_) => bail!(
+                "persist saveall timed out after {}s waiting for the coordinator",
+                (timeout + ENGINE_SAVE_CALLER_GRACE).as_secs()
+            ),
+        }
     }
 
     pub fn shutdown(&mut self) {
