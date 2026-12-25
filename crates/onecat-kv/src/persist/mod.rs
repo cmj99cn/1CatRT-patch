@@ -3,9 +3,14 @@
 
 use std::time::Duration;
 
+pub mod fingerprint;
 pub mod format;
 pub mod index;
 
+pub use fingerprint::{
+    FingerprintConfig, Fnv1a128, Role, build_fingerprint, combine, config_fingerprint, sample_file,
+    weights_fingerprint,
+};
 pub use format::{
     checksum, cleanup_tmp, ensure_dir, entry_file_name, entry_name, read_entry,
     validate_persist_dir, write_atomic, write_entry,
