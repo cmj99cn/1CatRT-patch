@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM — Unit tests for the prefix-cache persist entry format (`persist::format`).
+
+use super::testutil::TestDir;
+use super::*;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn sample_header(payload_len: u64) -> EntryHeader {
+    EntryHeader {
+        version: FORMAT_VERSION,
+        rank: 1,
+        world_size: 2,
+        block_size: 16,
+        tier: Tier::L2,
+        kv_bytes_per_block: 16,
+        state_bytes_per_slot: 8,
+        fingerprint: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        token_count: 48,
+        block_count: 3,
+        state_slot_count: 1,
+        payload_bytes: payload_len,
+    }
+}
+
+fn sample_payload() -> Vec<u8> {
+    let header = sample_header(0);
+    let len = (header.block_count * header.kv_bytes_per_block
+        + header.state_slot_count * header.state_bytes_per_slot) as usize;
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(3).wrapping_add(7))
+        .collect()
+}
+
+fn assert_header_eq(got: &EntryHeader, want: &EntryHeader) {
+    assert_eq!(got.version, want.version);
+    assert_eq!(got.rank, want.rank);
+    assert_eq!(got.world_size, want.world_size);
+    assert_eq!(got.block_size, want.block_size);
+    assert_eq!(got.tier, want.tier);
+    assert_eq!(got.kv_bytes_per_block, want.kv_bytes_per_block);
+    assert_eq!(got.state_bytes_per_slot, want.state_bytes_per_slot);
+    assert_eq!(got.fingerprint, want.fingerprint);
+    assert_eq!(got.token_count, want.token_count);
+    assert_eq!(got.block_count, want.block_count);
+    assert_eq!(got.state_slot_count, want.state_slot_count);
+    assert_eq!(got.payload_bytes, want.payload_bytes);
+}
+
+#[test]
+fn entry_roundtrip_preserves_header_and_payload() {
+    let dir = TestDir::new("roundtrip");
+    let path = dir.path().join("entry.bin");
+    let payload = sample_payload();
+    let header = sample_header(payload.len() as u64);
+
+    let written = write_entry(&path, &header, &payload).unwrap();
+    assert_eq!(
+        written,
+        (97 + payload.len() + 8) as u64,
+        "write_entry returns total encoded byte count"
+    );
+
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(
+        raw[8..12],
+        FORMAT_VERSION.to_le_bytes(),
+        "version directly follows the 8-byte magic"
+    );
+    assert_eq!(
+        raw[20..24],
+        header.block_size.to_le_bytes(),
+        "block_size precedes tier"
+    );
+    assert_eq!(raw[24], 1, "tier(u8) directly follows block_size");
+
+    let (got_header, got_payload, got_checksum) =
+        read_entry(&path, header.rank, header.world_size).unwrap();
+    assert_header_eq(&got_header, &header);
+    assert_eq!(got_payload, payload);
+    assert_eq!(got_checksum, checksum(&payload));
+}
+
+#[test]
+fn entry_rejects_wrong_magic_and_version() {
+    let dir = TestDir::new("magic-version");
+    let payload = sample_payload();
+    let header = sample_header(payload.len() as u64);
+    let good_path = dir.path().join("good.bin");
+    write_entry(&good_path, &header, &payload).unwrap();
+    let bytes = fs::read(&good_path).unwrap();
+
+    let mut bad_magic = bytes.clone();
+    bad_magic[0] ^= 0xff;
+    let magic_path = dir.path().join("magic.bin");
+    fs::write(&magic_path, &bad_magic).unwrap();
+    let err = read_entry(&magic_path, header.rank, header.world_size)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("magic"),
+        "unexpected error: {err}"
+    );
+
+    let mut bad_version = bytes;
+    bad_version[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let version_path = dir.path().join("version.bin");
+    fs::write(&version_path, &bad_version).unwrap();
+    let err = read_entry(&version_path, header.rank, header.world_size)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("version"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn entry_rejects_truncated_payload_and_bad_checksum() {
+    let dir = TestDir::new("truncated");
+    let payload = sample_payload();
+    let header = sample_header(payload.len() as u64);
+    let good_path = dir.path().join("good.bin");
+    write_entry(&good_path, &header, &payload).unwrap();
+    let bytes = fs::read(&good_path).unwrap();
+
+    let truncated_path = dir.path().join("truncated.bin");
+    fs::write(&truncated_path, &bytes[..bytes.len() - 1]).unwrap();
+    let err = read_entry(&truncated_path, header.rank, header.world_size)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("checksum"),
+        "unexpected error: {err}"
+    );
+
+    let mut corrupted = bytes;
+    let payload_offset = 97;
+    corrupted[payload_offset + 3] ^= 0x01;
+    let bad_crc_path = dir.path().join("bad-crc.bin");
+    fs::write(&bad_crc_path, &corrupted).unwrap();
+    let err = read_entry(&bad_crc_path, header.rank, header.world_size)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.to_lowercase().contains("checksum"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn entry_name_is_hash_derived_and_path_safe() {
+    assert_eq!(entry_name(0x534204491df96188), "534204491df96188");
+    assert_eq!(
+        entry_file_name(0x534204491df96188, 3),
+        "534204491df96188.r3.bin"
+    );
+    assert!(!entry_file_name(0x534204491df96188, 0).contains('/'));
+    assert!(!entry_file_name(0x534204491df96188, 0).contains(".."));
+
+    let err = validate_persist_dir(Path::new("/tmp/pfx"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("存档目录必须持久"), "unexpected error: {err}");
+    assert!(
+        err.contains("~/1catrt-prefix-cache"),
+        "unexpected error: {err}"
+    );
+    assert!(validate_persist_dir(Path::new("/var/tmp/pfx")).is_err());
+    assert!(validate_persist_dir(Path::new("/onecatrt-persist-ok")).is_ok());
+}
+
+#[test]
+fn write_atomic_leaves_no_tmp_and_sets_0600() {
+    let dir = TestDir::new("atomic");
+    let path = dir.path().join("file.bin");
+    write_atomic(&path, b"hello atomic").unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), b"hello atomic");
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let tmp_files: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_files.is_empty(), "leftover tmp files: {tmp_files:?}");
+
+    let subdir = dir.path().join("sub");
+    ensure_dir(&subdir).unwrap();
+    let dir_mode = fs::metadata(&subdir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+
+    let stale = dir.path().join("stale.tmp");
+    fs::write(&stale, b"stale").unwrap();
+    assert_eq!(cleanup_tmp(dir.path()).unwrap(), 1);
+    assert!(!stale.exists());
+    assert_eq!(cleanup_tmp(dir.path()).unwrap(), 0);
+}
+
+#[test]
+fn write_atomic_keeps_old_file_on_write_failure() {
+    let dir = TestDir::new("atomic-fail");
+    let target = dir.path().join("keep.bin");
+    fs::write(&target, b"old content").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = write_atomic(&target, b"new content");
+    assert!(result.is_err(), "write into read-only dir must fail");
+    assert_eq!(fs::read(&target).unwrap(), b"old content");
+
+    let tmp_files: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_files.is_empty(), "leftover tmp files: {tmp_files:?}");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+}

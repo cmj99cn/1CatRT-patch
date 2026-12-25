@@ -758,8 +758,14 @@ impl RankHiCacheHost {
 }
 
 #[cfg(test)]
-#[path = "persist_flow_tests.rs"]
+#[path = "persist_harness_tests.rs"]
 mod persist_harness;
+
+// Adaptive-counter save/round-trip, fingerprint-from-plan and space-probe tests (test-only
+// mount; split from the old `persist_flow_tests.rs` for the LOC cap).
+#[cfg(test)]
+#[path = "persist_adaptive_tests.rs"]
+mod adaptive_tests;
 
 #[cfg(test)]
 #[path = "persist_tests.rs"]
@@ -768,10 +774,25 @@ mod tests;
 // Restore-side (RESTOREALL) orchestration tests; test-only mount, the orchestration itself
 // lives in `persist_restore.rs` (persist.rs stays save-only per the task 10B file budget rule).
 #[cfg(test)]
+#[path = "persist_restore_fixtures_tests.rs"]
+mod restore_fixtures;
+
+#[cfg(test)]
 #[path = "persist_restore_tests.rs"]
 mod restore_tests;
 
+// Adaptive application, chains degradation and the task 11 late-release guarantee tests.
+#[cfg(test)]
+#[path = "persist_restore_extra_tests.rs"]
+mod restore_extra_tests;
+
 // Fake RESTOREALL rank workers shared by the restore flows (test-only; split for the LOC cap).
 #[cfg(test)]
-#[path = "persist_restore_fakes.rs"]
+#[path = "persist_restore_fakes_tests.rs"]
 mod restore_fakes;
+
+// Serve-lifecycle guarantees (task 11): sleep/wake write nothing, a disabled config stays
+// silent, and the ControlCmd save -> fresh-engine restore roundtrip hits the original tokens.
+#[cfg(test)]
+#[path = "persist_lifecycle_tests.rs"]
+mod lifecycle_tests;

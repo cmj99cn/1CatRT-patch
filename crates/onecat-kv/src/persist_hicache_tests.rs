@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM — Persist-path unit tests over the L2 tier: `L2HostHiCache` snapshot,
+// reservation/registration and budget accounting, plus the `PagedKvPool` hicache
+// restore plumbing (no DMA emission on restore, GDN slot attach D2H).
+
+use crate::block_pool::PagedKvPool;
+use crate::hicache::{
+    HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCachePrefetchOp, L2EntryRecord, L2HostHiCache,
+};
+
+#[test]
+fn l2_snapshot_lists_used_slots() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(4 * bpb, bpb);
+    assert!(
+        l2.snapshot_l2().is_empty(),
+        "empty L2 cache must snapshot to an empty Vec"
+    );
+
+    let op_a = l2.record_evict(0xBEEF, 0, None, None).unwrap();
+    let op_b = l2
+        .record_evict(0xCAFE, 1, Some(9), Some(vec![0x5A; 24]))
+        .unwrap();
+    let prefetched = l2.plan_prefetch(0xBEEF, 2, None).unwrap();
+    assert_eq!(prefetched.l2_slot_id, op_a.l2_slot_id);
+
+    let ticks: std::collections::HashMap<u64, (u64, u64)> = l2
+        .hot_entries()
+        .into_iter()
+        .map(|(hash, tick, hits)| (hash, (tick, hits)))
+        .collect();
+
+    let snapshot = l2.snapshot_l2();
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(
+        snapshot.iter().map(|r| r.block_hash).collect::<Vec<_>>(),
+        vec![0xBEEF, 0xCAFE],
+        "snapshot must be sorted by block_hash"
+    );
+
+    let a = snapshot[0];
+    assert_eq!(
+        a,
+        L2EntryRecord {
+            block_hash: 0xBEEF,
+            slot_id: op_a.l2_slot_id,
+            last_tick: ticks[&0xBEEF].0,
+            hit_count: ticks[&0xBEEF].1,
+            has_gdn: false,
+        }
+    );
+    assert_eq!(a.hit_count, 1, "prefetch increments hit_count");
+
+    let b = snapshot[1];
+    assert_eq!(
+        b,
+        L2EntryRecord {
+            block_hash: 0xCAFE,
+            slot_id: op_b.l2_slot_id,
+            last_tick: ticks[&0xCAFE].0,
+            hit_count: 0,
+            has_gdn: true,
+        }
+    );
+    assert_eq!(b.slot_id, 1);
+    assert!(
+        a.last_tick > b.last_tick,
+        "last_tick must preserve recency ordering"
+    );
+}
+
+#[test]
+fn register_restored_makes_prefetch_plannable() {
+    let bpb = 512usize;
+    let mut l2 = L2HostHiCache::new(4 * bpb, bpb);
+    let hash = 0xABCDu64;
+    let slot = l2.reserve_slot_for_restore(0).unwrap();
+    l2.register_restored(hash, slot, true, 42);
+
+    assert!(l2.contains(hash));
+    assert_eq!(l2.slot_of(hash), Some(slot));
+    assert!(l2.has_gdn_snapshot(hash));
+    let op = l2
+        .plan_prefetch(hash, 7, Some(3))
+        .expect("restored L2 entry must be prefetch-plannable");
+    assert_eq!(
+        op,
+        HiCachePrefetchOp {
+            block_hash: hash,
+            l2_slot_id: slot,
+            dst_l1_block_id: 7,
+            dst_gdn_snapshot_slot: Some(3),
+        }
+    );
+
+    let snapshot = l2.snapshot_l2();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].slot_id, slot);
+    assert!(snapshot[0].has_gdn);
+    assert_eq!(
+        snapshot[0].last_tick, 43,
+        "restored last_tick seeds the clock and prefetch advances it"
+    );
+
+    // Duplicate registration is idempotent: the existing entry wins and the extra reserved
+    // slot is recycled instead of leaking.
+    let duplicate_slot = l2.reserve_slot_for_restore(0).unwrap();
+    l2.register_restored(hash, duplicate_slot, false, 99);
+    assert_eq!(l2.l2_blocks_stored(), 1);
+    let after_dup = l2.snapshot_l2();
+    assert_eq!(after_dup.len(), 1);
+    assert_eq!(after_dup[0].slot_id, slot);
+    assert_eq!(after_dup[0].last_tick, 43);
+    assert!(after_dup[0].has_gdn);
+    assert_eq!(
+        l2.reserve_slot_for_restore(0),
+        Some(duplicate_slot),
+        "recycled duplicate slot must be reusable"
+    );
+
+    // Saved ticks drive LRU order after restore: the older restored entry is evicted first.
+    let mut ordered = L2HostHiCache::new(2 * bpb, bpb);
+    let newer_slot = ordered.reserve_slot_for_restore(0).unwrap();
+    ordered.register_restored(0x20, newer_slot, false, 50);
+    let older_slot = ordered.reserve_slot_for_restore(0).unwrap();
+    ordered.register_restored(0x10, older_slot, false, 10);
+    assert_eq!(
+        ordered
+            .snapshot_l2()
+            .iter()
+            .map(|r| r.last_tick)
+            .collect::<Vec<_>>(),
+        vec![10, 50],
+        "snapshot keeps per-entry saved ticks"
+    );
+    let replacement = ordered.reserve_slot_for_restore(0).unwrap();
+    assert_eq!(replacement, older_slot);
+    assert!(!ordered.contains(0x10), "older restored entry is LRU");
+    assert!(ordered.contains(0x20));
+}
+
+#[test]
+fn register_restored_respects_byte_budget() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(bpb, bpb);
+    assert_eq!(
+        l2.reserve_slot_for_restore(1),
+        None,
+        "reserved bytes plus extra bytes must fit in max_bytes"
+    );
+    assert_eq!(l2.reserve_slot_for_restore(0), Some(0));
+    assert_eq!(
+        l2.reserve_slot_for_restore(0),
+        None,
+        "an unregistered reservation consumes the only slot"
+    );
+    l2.register_restored(0x51, 0, false, 1);
+
+    assert_eq!(
+        l2.reserve_slot_for_restore(bpb),
+        None,
+        "extra bytes beyond capacity must fail the reservation"
+    );
+    assert!(
+        l2.contains(0x51),
+        "a failed reservation must not evict live entries"
+    );
+    assert_eq!(l2.l2_bytes_used(), bpb);
+
+    let mut zero_budget = L2HostHiCache::new(0, bpb);
+    assert_eq!(zero_budget.max_slots(), 0);
+    assert_eq!(zero_budget.reserve_slot_for_restore(0), None);
+
+    // Under budget pressure, a valid reservation evicts the LRU entry without emitting DMA.
+    let mut full = L2HostHiCache::new(2 * bpb, bpb);
+    full.record_evict(0x1, 0, None, None).unwrap();
+    full.record_evict(0x2, 1, None, None).unwrap();
+    assert_eq!(full.l2_blocks_stored(), 2);
+    let recycled = full.reserve_slot_for_restore(0).unwrap();
+    assert_eq!(full.l2_blocks_stored(), 1);
+    assert!(
+        !full.contains(0x1),
+        "LRU entry must be evicted to make room"
+    );
+    assert!(full.contains(0x2));
+    full.register_restored(0x3, recycled, false, 10);
+    assert_eq!(full.l2_blocks_stored(), 2);
+    assert_eq!(full.l2_bytes_used(), 2 * bpb);
+
+    // extra_bytes declared at reservation time is charged to l2_bytes_used after registration.
+    let mut tracked = L2HostHiCache::new(3 * bpb, bpb);
+    let tracked_slot = tracked.reserve_slot_for_restore(bpb).unwrap();
+    tracked.register_restored(0x77, tracked_slot, true, 10);
+    assert_eq!(
+        tracked.l2_bytes_used(),
+        2 * bpb,
+        "registration must charge bytes_per_block + extra_bytes"
+    );
+    let pin = tracked.plan_prefetch(0x77, 0, None).unwrap();
+    assert_eq!(
+        tracked.reserve_slot_for_restore(bpb),
+        None,
+        "charged extra_bytes must constrain later reservations"
+    );
+    assert!(tracked.contains(0x77));
+    assert_eq!(tracked.l2_bytes_used(), 2 * bpb);
+    tracked.unpin_prefetch_ops(&[pin]);
+
+    // Eviction uses the charged total (bpb + extra), so pressure from the extra bytes evicts
+    // the restored entry even though two KV blocks alone would have fit.
+    let mut evicting = L2HostHiCache::new(3 * bpb, bpb);
+    let restored_slot = evicting.reserve_slot_for_restore(bpb).unwrap();
+    evicting.register_restored(0x77, restored_slot, true, 10);
+    evicting.record_evict(0xAA, 0, None, None).unwrap();
+    assert_eq!(evicting.l2_bytes_used(), 3 * bpb);
+    assert_eq!(
+        evicting.reserve_slot_for_restore(0),
+        Some(restored_slot),
+        "oldest restored entry is evicted to satisfy budget"
+    );
+    assert!(!evicting.contains(0x77));
+    assert!(evicting.contains(0xAA));
+    assert_eq!(evicting.l2_bytes_used(), bpb);
+}
+
+#[test]
+fn register_restored_does_not_emit_dma_ops() {
+    let bpb = 1024usize;
+    let mut pool = PagedKvPool::new(4, 4, true);
+    pool.enable_hicache(8 * bpb, bpb);
+    let hash = 0xDEAD_BEEFu64;
+
+    let slot = {
+        let l2 = pool
+            .hicache_mut()
+            .expect("hicache must be enabled on the pool");
+        let slot = l2.reserve_slot_for_restore(0).unwrap();
+        l2.register_restored(hash, slot, true, 77);
+        slot
+    };
+
+    assert!(
+        pool.take_evict_ops().is_empty(),
+        "restore registration must not queue L1->L2 DMA eviction ops"
+    );
+    assert!(
+        pool.take_prefetch_ops().is_empty(),
+        "restore registration must not queue L2->L1 DMA prefetch ops"
+    );
+    assert!(pool.hicache().unwrap().contains(hash));
+
+    // The restored entry is plannable, but planning returns the op directly and still queues
+    // no DMA onto the pool's pending vectors.
+    let op = pool
+        .hicache_mut()
+        .unwrap()
+        .plan_prefetch(hash, 2, Some(5))
+        .expect("restored hash must be prefetch-plannable");
+    assert_eq!(op.l2_slot_id, slot);
+    assert!(pool.take_prefetch_ops().is_empty());
+    assert!(pool.take_evict_ops().is_empty());
+}
+
+#[test]
+fn record_evict_after_restore_replaces_reserved_extra_bytes() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(2 * bpb, bpb);
+    let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+    l2.register_restored(0x99, slot, true, 1);
+    assert_eq!(l2.l2_bytes_used(), 2 * bpb);
+
+    let payload = vec![0xCD; bpb];
+    let op = l2
+        .record_evict(0x99, 3, Some(11), Some(payload.clone()))
+        .expect("existing restored entry update must emit the GDN evict op");
+    assert_eq!(op.block_hash, 0x99);
+    assert_eq!(op.l2_slot_id, slot);
+    assert_eq!(op.gdn_snapshot_slot, Some(11));
+    assert_eq!(
+        l2.l2_bytes_used(),
+        2 * bpb,
+        "reserved extra bytes must be replaced, not stacked on the payload"
+    );
+    assert!(l2.l2_bytes_used() <= l2.max_bytes());
+    assert_eq!(l2.gdn_payload(0x99), Some(payload.as_slice()));
+    assert_eq!(l2.gdn_snapshot_slot(0x99), Some(11));
+    assert_eq!(l2.remove(0x99), Some(slot));
+    assert_eq!(l2.l2_bytes_used(), 0);
+}
+
+#[test]
+fn attach_gdn_payload_after_restore_does_not_double_count() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(2 * bpb, bpb);
+    let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+    l2.register_restored(0x88, slot, true, 1);
+    assert_eq!(l2.l2_bytes_used(), 2 * bpb);
+
+    let payload = vec![0xAB; bpb];
+    assert!(
+        l2.attach_gdn_snapshot(0x88, 9, Some(payload.clone())),
+        "mounting a payload replaces the reserved extra bytes without eviction"
+    );
+    assert_eq!(l2.gdn_payload(0x88), Some(payload.as_slice()));
+    assert_eq!(l2.gdn_snapshot_slot(0x88), Some(9));
+    assert_eq!(
+        l2.l2_bytes_used(),
+        2 * bpb,
+        "total_bytes must count the GDN payload once"
+    );
+    assert_eq!(l2.remove(0x88), Some(slot));
+    assert_eq!(l2.l2_bytes_used(), 0);
+}
+
+#[test]
+fn restored_gdn_entry_emits_d2h_op_when_gdn_slot_arrives() {
+    let bpb = 1024usize;
+    let mut pool = PagedKvPool::new(4, 4, true);
+    pool.enable_hicache(8 * bpb, bpb);
+    let hash = 0x1234u64;
+
+    let slot = {
+        let l2 = pool.hicache_mut().unwrap();
+        let slot = l2.reserve_slot_for_restore(0).unwrap();
+        l2.register_restored(hash, slot, true, 5);
+        assert!(l2.has_gdn_snapshot(hash));
+        assert!(
+            !l2.has_live_gdn_slot(hash),
+            "metadata-only restored GDN entry has no live host slot yet"
+        );
+        slot
+    };
+    assert!(pool.take_evict_ops().is_empty());
+
+    assert!(pool.attach_evicted_gdn_snapshot(hash, 7, None));
+    let ops = pool.take_evict_ops();
+    assert_eq!(
+        ops.len(),
+        1,
+        "attaching a new GPU GDN slot to a restored entry must emit a GDN-only D2H op"
+    );
+    assert_eq!(ops[0].block_hash, hash);
+    assert_eq!(ops[0].l1_block_id, HICACHE_SKIP_KV_EVICT_L1_BLOCK);
+    assert_eq!(ops[0].l2_slot_id, slot);
+    assert_eq!(ops[0].gdn_snapshot_slot, Some(7));
+    assert_eq!(pool.hicache().unwrap().gdn_snapshot_slot(hash), Some(7));
+    assert!(pool.hicache().unwrap().has_live_gdn_slot(hash));
+    assert!(pool.take_prefetch_ops().is_empty());
+}

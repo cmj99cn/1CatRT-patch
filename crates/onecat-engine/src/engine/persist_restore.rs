@@ -332,11 +332,37 @@ fn finish_report(
 /// index, gate by fingerprint/capacity through `plan_restore`, then per entry validate,
 /// reserve, dispatch `WorkerCmd::PersistRestore`, and on all-rank success adopt (L1) or
 /// register (L2). Finally apply `adaptive.bin` (missing = non-fatal, spec §7).
+///
+/// Late-release contract (task 11): an entry that timed out with an outstanding rank reply
+/// keeps its block/GDN reservations until this driver returns — after the closing drain on
+/// the Ok path, or on the bail path. A rank worker still streaming H2D into those blocks
+/// must never have them re-reserved by a later entry and overwritten by the late reply.
 pub(super) fn execute_persist_restore_workers(
     scheduler: &mut ContinuousScheduler,
     worker_txs: &[std_mpsc::Sender<WorkerCmd>],
     worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
     request: &PersistRestoreRequest,
+) -> Result<PersistRestoreReport> {
+    let mut late_releases: Vec<PersistEntryRestore> = Vec::new();
+    let res = restore_all_inner(
+        scheduler,
+        worker_txs,
+        worker_done_rxs,
+        request,
+        &mut late_releases,
+    );
+    for entry in &late_releases {
+        release_reservations(scheduler, entry);
+    }
+    res
+}
+
+fn restore_all_inner(
+    scheduler: &mut ContinuousScheduler,
+    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    request: &PersistRestoreRequest,
+    late_releases: &mut Vec<PersistEntryRestore>,
 ) -> Result<PersistRestoreReport> {
     info!("persist: restoreall begin");
     let t0 = Instant::now();
@@ -560,6 +586,8 @@ pub(super) fn execute_persist_restore_workers(
         let mut entry_ok = true;
         let mut entry_reason = SkipReason::Missing;
         let mut entry_bytes = 0u64;
+        // A rank that never answered inside its budget may still be H2D-writing this entry.
+        let mut entry_worker_timeout = false;
         for (rank, rx) in worker_done_rxs.iter().enumerate() {
             loop {
                 let remaining = request.deadline.saturating_duration_since(Instant::now());
@@ -620,6 +648,7 @@ pub(super) fn execute_persist_restore_workers(
                         warn!(entry = %name, rank, "persist: restore entry timed out waiting for rank");
                         entry_ok = false;
                         entry_reason = SkipReason::Timeout;
+                        entry_worker_timeout = true;
                         stale_pending[rank] += 1;
                         break;
                     }
@@ -631,7 +660,13 @@ pub(super) fn execute_persist_restore_workers(
             }
         }
         if !entry_ok {
-            release_reservations(scheduler, &job_entry);
+            if entry_worker_timeout {
+                // Late-release contract: hold the reservation until the driver returns
+                // (after the closing drain, or on the bail path) — see the wrapper.
+                late_releases.push(job_entry.clone());
+            } else {
+                release_reservations(scheduler, &job_entry);
+            }
             note_skip(&mut skipped, name, entry_reason);
             continue;
         }

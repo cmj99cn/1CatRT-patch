@@ -2,7 +2,8 @@
 // 1Cat-vLLM 2.0.0 — Prefix-cache persist SAVEALL orchestration tests: coordinator-free budget,
 // per-entry-failure and index-commit-order coverage (fake workers driving real files to disk;
 // real GPU D2H coverage lands in the task 12 V100 acceptance run). Shared fake harness and the
-// fake-engine driven flows live in `persist_flow_tests.rs`.
+// fake-engine driven flows live in `persist_harness_tests.rs` (fakes) and
+// `persist_adaptive_tests.rs` (adaptive/fingerprint/probe).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

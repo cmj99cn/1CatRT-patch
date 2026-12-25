@@ -52,5 +52,23 @@ pub struct EntryHeader {
 }
 
 #[cfg(test)]
-#[path = "../persist_tests.rs"]
-mod tests;
+#[path = "../persist_fingerprint_tests.rs"]
+mod fingerprint_tests;
+#[cfg(test)]
+#[path = "../persist_format_tests.rs"]
+mod format_tests;
+#[cfg(test)]
+#[path = "../persist_hicache_tests.rs"]
+mod hicache_tests;
+#[cfg(test)]
+#[path = "../persist_index_tests.rs"]
+mod index_tests;
+#[cfg(test)]
+#[path = "../persist_plan_tests.rs"]
+mod plan_tests;
+#[cfg(test)]
+#[path = "../persist_radix_tests.rs"]
+mod radix_tests;
+#[cfg(test)]
+#[path = "../persist_testutil_tests.rs"]
+mod testutil;
