@@ -14,13 +14,13 @@
 # Exit 0 = every assertion passed. Artifacts land in tools/v2/results/<stamp>/ (untracked).
 # The archive dir is the persistent ~/1catrt-prefix-cache (persist rejects /tmp by design).
 #
-# Owner port rule: NEVER 9001/9002/9003; deployment is pinned to --port 9011 (pre-checked free).
+# Owner port rule: NEVER 9000-9003; deployment is pinned to --port 9011 (pre-checked free).
 set -euo pipefail
 
 usage() {
   echo "Usage: $0" >&2
   echo "Optional env: ONECAT_E2E_MODEL ONECAT_E2E_DRAFT ONECAT_E2E_PERSIST_DIR" >&2
-  echo "              ONECAT_E2E_PORT (default 9011; 9001-9003 forbidden) ONECAT_E2E_MAX_TOKENS" >&2
+  echo "              ONECAT_E2E_PORT (default 9011; 9000-9003 forbidden) ONECAT_E2E_MAX_TOKENS" >&2
   exit 2
 }
 [[ $# -eq 0 ]] || usage
@@ -52,7 +52,7 @@ diag() { DIAG_LOG=${1:-}; }
 diag ""
 
 case "$port" in
-  9001 | 9002 | 9003) die "port $port is reserved (owner rule): deploy on 9011" ;;
+  9000 | 9001 | 9002 | 9003) die "port $port is reserved (owner rule): deploy on 9011" ;;
 esac
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
