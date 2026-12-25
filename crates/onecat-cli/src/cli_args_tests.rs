@@ -320,6 +320,68 @@ fn verify_prefix_contract_flags_parse_with_defaults_and_overrides() {
 }
 
 #[test]
+fn prefix_cache_persist_flags_parse_for_serve_and_plan() {
+    for sub in ["serve", "plan"] {
+        let default_cli = Cli::try_parse_from(["onecat", sub, "--model", "/m"]).unwrap();
+        match default_cli.command {
+            Commands::Serve {
+                prefix_cache_persist,
+                prefix_cache_persist_timeout_secs,
+                prefix_cache_persist_restore_limit_secs,
+                ..
+            }
+            | Commands::Plan {
+                prefix_cache_persist,
+                prefix_cache_persist_timeout_secs,
+                prefix_cache_persist_restore_limit_secs,
+                ..
+            } => {
+                assert_eq!(prefix_cache_persist, None);
+                assert_eq!(prefix_cache_persist_timeout_secs, 60);
+                assert_eq!(prefix_cache_persist_restore_limit_secs, 5);
+            }
+            other => panic!("expected Serve or Plan, got {other:?}"),
+        }
+
+        let custom_cli = Cli::try_parse_from([
+            "onecat",
+            sub,
+            "--model",
+            "/m",
+            "--prefix-cache-persist",
+            "/var/lib/1cat/persist",
+            "--prefix-cache-persist-timeout-secs",
+            "120",
+            "--prefix-cache-persist-restore-limit-secs",
+            "9",
+        ])
+        .unwrap();
+        match custom_cli.command {
+            Commands::Serve {
+                prefix_cache_persist,
+                prefix_cache_persist_timeout_secs,
+                prefix_cache_persist_restore_limit_secs,
+                ..
+            }
+            | Commands::Plan {
+                prefix_cache_persist,
+                prefix_cache_persist_timeout_secs,
+                prefix_cache_persist_restore_limit_secs,
+                ..
+            } => {
+                assert_eq!(
+                    prefix_cache_persist,
+                    Some(PathBuf::from("/var/lib/1cat/persist"))
+                );
+                assert_eq!(prefix_cache_persist_timeout_secs, 120);
+                assert_eq!(prefix_cache_persist_restore_limit_secs, 9);
+            }
+            other => panic!("expected Serve or Plan, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
     for sub in ["plan", "bench", "serve"] {
         let def = Cli::try_parse_from(["onecat", sub, "--model", "/m"]).unwrap();

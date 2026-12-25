@@ -19,7 +19,7 @@ use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind};
+use onecat_plan::{EngineConfig, KvCodecKind, ListenConfig, PrefixCachePersist};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -183,6 +183,9 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            prefix_cache_persist,
+            prefix_cache_persist_timeout_secs,
+            prefix_cache_persist_restore_limit_secs,
             no_strict,
             json,
             scheduler,
@@ -205,6 +208,12 @@ async fn main() -> Result<()> {
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
+            let persist = PrefixCachePersist {
+                dir: prefix_cache_persist,
+                save_timeout_secs: prefix_cache_persist_timeout_secs,
+                restore_limit_secs: prefix_cache_persist_restore_limit_secs,
+            };
+            persist.validate(defaults.enable_prefix_cache)?;
             let cfg = EngineConfig {
                 tp_size: resolved_tp,
                 pp_size: pp,
@@ -218,6 +227,7 @@ async fn main() -> Result<()> {
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                 hicache_cpu_gb: hicache_gb.max(0.0),
                 spec_dynamic: !no_spec_dynamic,
+                persist,
                 ..defaults
             };
             let hw = probe_all_devices()?;
@@ -306,6 +316,7 @@ async fn main() -> Result<()> {
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb.max(0.0),
                     spec_dynamic: !no_spec_dynamic,
+                    persist: PrefixCachePersist::default(),
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
@@ -342,6 +353,7 @@ async fn main() -> Result<()> {
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb.max(0.0),
                 spec_dynamic: !no_spec_dynamic,
+                persist: PrefixCachePersist::default(),
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
@@ -401,6 +413,9 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            prefix_cache_persist,
+            prefix_cache_persist_timeout_secs,
+            prefix_cache_persist_restore_limit_secs,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -442,6 +457,12 @@ async fn main() -> Result<()> {
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
+            let persist = PrefixCachePersist {
+                dir: prefix_cache_persist,
+                save_timeout_secs: prefix_cache_persist_timeout_secs,
+                restore_limit_secs: prefix_cache_persist_restore_limit_secs,
+            };
+            persist.validate(defaults.enable_prefix_cache)?;
             if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
                 let pre_cfg = EngineConfig {
                     tp_size: resolved_tp,
@@ -459,6 +480,7 @@ async fn main() -> Result<()> {
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb.max(0.0),
                     spec_dynamic: !no_spec_dynamic,
+                    persist: persist.clone(),
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
@@ -494,11 +516,14 @@ async fn main() -> Result<()> {
                 enable_cudagraph: !no_cudagraph,
                 // Idle V100 GPUs sit at 135 MHz (P8); only hard-enforce min_sm_clock when explicitly requested.
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                host: host.clone(),
-                port,
+                listen: ListenConfig {
+                    host: host.clone(),
+                    port,
+                },
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb.max(0.0),
                 spec_dynamic: !no_spec_dynamic,
+                persist,
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {

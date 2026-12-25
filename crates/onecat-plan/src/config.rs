@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (strictly <= 25 fields, zero env-var zoo).
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
+use anyhow::{Result, bail};
 use onecat_ops::OnecatKvCodec;
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +74,131 @@ fn default_true() -> bool {
     true
 }
 
+fn default_persist_save_timeout_secs() -> u64 {
+    60
+}
+
+fn default_persist_restore_limit_secs() -> u64 {
+    5
+}
+
+/// Opt-in prefix-cache persistence to a durable local directory.
+///
+/// Disabled by default (`dir == None`, no runtime behavior change). When enabled, the engine
+/// writes one snapshot on graceful shutdown and restores one snapshot at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixCachePersist {
+    /// Durable directory for prefix-cache snapshots (`None` disables persistence).
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Graceful-shutdown save timeout in seconds (default: 60).
+    #[serde(default = "default_persist_save_timeout_secs")]
+    pub save_timeout_secs: u64,
+    /// Startup restore time limit in seconds (default: 5).
+    #[serde(default = "default_persist_restore_limit_secs")]
+    pub restore_limit_secs: u64,
+}
+
+impl Default for PrefixCachePersist {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            save_timeout_secs: default_persist_save_timeout_secs(),
+            restore_limit_secs: default_persist_restore_limit_secs(),
+        }
+    }
+}
+
+impl PrefixCachePersist {
+    /// Returns whether on-disk persistence is enabled (`dir` is set).
+    pub fn enabled(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    /// Validates this persistence configuration against prefix-cache enablement and temp dirs.
+    ///
+    /// Performs a lexical check rejecting `/tmp`, `/var/tmp`, and `$TMPDIR` descendants. Because
+    /// `onecat-plan` sits below `onecat-kv` in the dependency stack it cannot call
+    /// `onecat_kv::persist::format::validate_persist_dir`; that canonicalize-based authoritative
+    /// check is re-run by the engine side. The small overlap is a deliberate layering cost.
+    pub fn validate(&self, enable_prefix_cache: bool) -> Result<()> {
+        let Some(dir) = self.dir.as_ref() else {
+            return Ok(());
+        };
+        if !enable_prefix_cache {
+            bail!(
+                "prefix cache 持久化目录 {} 已配置，但 prefix cache 未启用：请启用 prefix cache 或移除 --prefix-cache-persist",
+                dir.display()
+            );
+        }
+        let normalized = normalize_lexical(dir);
+        for root in temp_roots() {
+            if normalized.starts_with(&root) {
+                bail!(
+                    "prefix cache 持久化目录 {} 位于临时目录 {} 之下：目录必须持久（/tmp 重启即清空），请改用如 ~/1catrt-prefix-cache",
+                    dir.display(),
+                    root.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn temp_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        normalize_lexical(Path::new("/tmp")),
+        normalize_lexical(Path::new("/var/tmp")),
+    ];
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        let path = PathBuf::from(tmpdir);
+        if !path.as_os_str().is_empty() {
+            roots.push(normalize_lexical(&path));
+        }
+    }
+    roots
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// HTTP listen endpoint retained on `EngineConfig` (host + port).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 18000,
+        }
+    }
+}
+
 /// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -94,8 +220,7 @@ pub struct EngineConfig {
     pub enable_cudagraph: bool,
     pub enable_prefix_cache: bool,
     pub min_sm_clock_mhz: i32,
-    pub host: String,
-    pub port: u16,
+    pub listen: ListenConfig,
     pub loader_threads: usize,
     pub repack_qpn2_on_load: bool,
     /// Speculative draft steps (0 disables; 1..=7 supports MTP4, DSpark5, DFlash2-7).
@@ -107,6 +232,9 @@ pub struct EngineConfig {
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
     pub spec_dynamic: bool,
+    /// Prefix-cache persistence settings (disabled by default; `dir == None`).
+    #[serde(default)]
+    pub persist: PrefixCachePersist,
 }
 
 impl Default for EngineConfig {
@@ -130,13 +258,13 @@ impl Default for EngineConfig {
             enable_cudagraph: true,
             enable_prefix_cache: true,
             min_sm_clock_mhz: 1200,
-            host: "0.0.0.0".to_string(),
-            port: 18000,
+            listen: ListenConfig::default(),
             loader_threads: 2,
             repack_qpn2_on_load: true,
             mtp_steps: 4,
             hicache_cpu_gb: 0.0,
             spec_dynamic: true,
+            persist: PrefixCachePersist::default(),
         }
     }
 }
@@ -250,5 +378,63 @@ mod tests {
         assert_eq!(cfg.effective_served_name(), "Qwen4-35B-A3B-FP8");
         cfg.served_name = Some("custom-qwen4".to_string());
         assert_eq!(cfg.effective_served_name(), "custom-qwen4");
+    }
+
+    #[test]
+    fn persist_defaults_to_disabled() {
+        let cfg = EngineConfig::default();
+        assert_eq!(cfg.persist.dir, None);
+        assert_eq!(cfg.persist.save_timeout_secs, 60);
+        assert_eq!(cfg.persist.restore_limit_secs, 5);
+        assert!(!cfg.persist.enabled());
+
+        let defaults = PrefixCachePersist::default();
+        assert_eq!(defaults.dir, None);
+        assert_eq!(defaults.save_timeout_secs, 60);
+        assert_eq!(defaults.restore_limit_secs, 5);
+        assert!(!defaults.enabled());
+    }
+
+    #[test]
+    fn validate_rejects_tmp_dir() {
+        for dir in ["/tmp/persist-cache", "/var/tmp/persist-cache"] {
+            let persist = PrefixCachePersist {
+                dir: Some(PathBuf::from(dir)),
+                ..PrefixCachePersist::default()
+            };
+            let err = persist
+                .validate(true)
+                .expect_err("temp directory must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains("持久"), "unexpected message: {msg}");
+            assert!(msg.contains("1catrt-prefix-cache"));
+        }
+
+        let persistent = PrefixCachePersist {
+            dir: Some(PathBuf::from("/var/lib/1cat/persist-cache")),
+            ..PrefixCachePersist::default()
+        };
+        persistent
+            .validate(true)
+            .expect("persistent directory must be accepted");
+        PrefixCachePersist::default()
+            .validate(false)
+            .expect("disabled persistence is always valid");
+    }
+
+    #[test]
+    fn validate_rejects_persist_without_prefix_cache() {
+        let persist = PrefixCachePersist {
+            dir: Some(PathBuf::from("/var/lib/1cat/persist-cache")),
+            ..PrefixCachePersist::default()
+        };
+        let err = persist
+            .validate(false)
+            .expect_err("persist requires prefix cache");
+        let msg = err.to_string();
+        assert!(msg.contains("prefix cache"), "unexpected message: {msg}");
+        persist
+            .validate(true)
+            .expect("persist valid when prefix cache enabled");
     }
 }
