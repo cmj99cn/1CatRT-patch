@@ -49,15 +49,21 @@ L1 条目 H2D 到新分配物理块/slot 并 adopt 进 radix 树 + 注册 checkp
 
 ```
 魔数/版本：条目 "ONECPFX1"，索引 "ONECIDX1"
-条目头：  version(u32) | rank(u32) | world_size(u32) | block_size(u32)
-          kv_bytes_per_block(u64) | state_bytes_per_slot(u64)
-          fingerprint(u128) | token_count(u64) | block_count(u64)
-          header_crc(crc32fast)
+条目头（严格按此顺序，纯小端字节打包，无对齐填充）：
+          version(u32) | rank(u32) | world_size(u32) | block_size(u32)
+          | tier(u8: 0=L1, 1=L2)
+          | kv_bytes_per_block(u64) | state_bytes_per_slot(u64)
+          | fingerprint(u128) | token_count(u64) | block_count(u64)
+          | state_slot_count(u64) | payload_bytes(u64)
+          | header_checksum(u64, 自实现 FNV-1a 64，覆盖此前所有头部字节)
 KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复用现成 D2H/H2D 例程）
-状态段：   n_slots × state_bytes_per_slot + checkpoint 目录（block_hash, token_count, tier, last_tick）
-尾部：    payload_crc
-索引：    entry_count(u32) × { name[20] | token_count | bytes | last_tick | fingerprint } + index_crc
+状态段：   state_slot_count × state_bytes_per_slot + checkpoint 目录（block_hash, token_count, tier, last_tick）
+尾部：    payload_checksum(u64, FNV-1a 64，覆盖 KV 段+状态段全部字节)
+索引：    entry_count(u32) × { name[20] | token_count(u64) | bytes(u64) | last_tick(u64)
+          | tier(u8) | fingerprint(u128) } + index_checksum(u64)
 ```
+
+> 校验和为自实现 FNV-1a 64（零新依赖裁决，见计划全局约束），不使用 crc32fast。
 
 - 字节布局直接复用 `Qwen4KvBlockHostLayout` / `Qwen4RecurrentHostLayout`（`qwen4_moe/hicache.rs:216/297/459/557`），
   不新发明布局、不写新 kernel。
