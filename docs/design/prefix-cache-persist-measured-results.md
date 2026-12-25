@@ -2,20 +2,19 @@
 
 > **规格**：[`docs/superpowers/specs/2026-12-25-prefix-cache-persist-design.md`](../superpowers/specs/2026-12-25-prefix-cache-persist-design.md) §9（GPU 端到端）/ §11（部署参数）。
 > **验收脚本**：[`tools/v2/prefix_cache_persist_e2e.sh`](../../tools/v2/prefix_cache_persist_e2e.sh)。
-> **执行状态：待 GPU 空出。** 本机两张 Tesla V100 当前被 Strata 服务链（自带模型后端，部署期前不许停止）占满显存，
-> GPU 端到端验收属于部署期动作。脚本已写成随时可跑的成品，显存空出后在 V100 主机上执行：
+> **执行状态：已执行，PASS（2026-12-25，Owner 授权停 Strata 后执行；`E2E_EXIT=0`）。**
+> 产物目录：`tools/v2/results/prefix-cache-persist-e2e-20261225-231720/`（plan.json、每轮 content/reasoning、
+> 24 个 diff 文件全 0 字节、summary.txt、两轮 serve 日志）；存档目录为持久路径 `~/1catrt-prefix-cache`（非 /tmp）。
+>
+> 复现命令（执行前需两张 V100 空闲；部署端口固定 9011，9000-9003 为保留端口禁用，脚本内 `ss` 预检）：
 >
 > ```bash
-> # 前置：nvidia-smi 两张卡空闲；9011 端口空闲（脚本内 ss 预检，9001/9002/9003 为保留端口，禁用）
 > bash tools/v2/prefix_cache_persist_e2e.sh
 > ```
->
-> 产物落盘 `tools/v2/results/prefix-cache-persist-e2e-<时间戳>/`（plan.json、每轮 content/reasoning、
-> TTFT/命中指标、两轮 serve 日志、diff 结果）；存档目录为持久路径 `~/1catrt-prefix-cache`（persist 按设计拒绝 /tmp）。
 
 ---
 
-## 1. 验收内容（脚本断言，循环 2 遍）
+## 1. 验收内容（脚本断言，循环 2 遍，全部通过）
 
 1. `onecat plan --json` 先行，存档到结果目录；
 2. 按规格 §11 参数起服务（`--prefix-cache-persist ~/1catrt-prefix-cache --port 9011`）；
@@ -24,20 +23,27 @@
 5. 同参数重启，断言接流量前日志出现 `persist: restored` / `persist: enabled dir=` 总计行；
 6. 再 6 轮，逐轮 `diff` 重启前后输出——`content` 与 `reasoning` 分别**逐 token 必须完全一致**。
 
-## 2. 实测数字（全部待实测，执行后逐项填写）
+## 2. 实测数字（2026-12-25，`prefix-cache-persist-e2e-20261225-231720`）
 
 | 项目 | 数值 | 备注 |
 |---|---|---|
-| 机器 / 主机名 | 待实测 | V100 双卡主机 |
-| GPU | 待实测 | 2× Tesla V100 32GB（SXM2/PCIe 与 SM 时钟待记录） |
-| 模型与参数量 | 待实测 | `~/models/Qwen4-35B-A3B-NVFP4`（MoE，总参 ~35B / 激活 ~3B，NVFP4 权重）+ 草稿 `~/models/Qwen4-35B-A3B-DFlash2`（`--mtp-steps 7`） |
-| `--kv-codec` | 待实测 | 部署值 `int8`；int8 相对 fp16 的质量对照另附 |
-| 上下文长度 | 待实测 | 请求 `--max-context 1048576`；以 `plan.json` 实测物理上限为准，放不下就报实际上限 |
-| 存档条目数与体积 | 待实测 | 脚本记录 `entries=`、`index.bin bytes=`、`du -sh` |
-| 保存耗时 | 待实测 | 冷停日志 `persist: saveall wrote ... in ... ms` |
-| 恢复耗时 | 待实测 | 暖启日志 `persist: restored ... ms=` 逐条与 `persist: enabled dir=` 总计行 |
-| TTFT（重启前 / 重启后命中） | 待实测 | 脚本每轮记录 `ttft_s=` 与 `prefix_hits+`/`cached_tokens+`，断言重启后 TTFT 接近热请求 |
-| 冷 / 暖启动时间差 | 待实测 | `/health` 的 `ready_secs` 两次之差（summary.txt） |
+| 机器 / 主机名 | 本机双卡 V100 主机 | 主机名按仓库纪律不落公开文档 |
+| GPU | 2× Tesla V100-SXM2-32GB（SM70） | `plan.json`：NVLink full-mesh，观测最低 SM 时钟 1530 MHz；总 VRAM 34,072,559,616 B，可用 31,346,755,415 B |
+| 模型与参数量 | `Qwen4-35B-A3B-NVFP4`：`qwen4_moe`（`Qwen4MoeForConditionalGeneration`），MoE 总参 ~35B / 激活 ~3B，NVFP4；实测权重 13,252,818,371 B（≈12.34 GiB） | 草稿 `Qwen4-35B-A3B-DFlash2`，`--mtp-steps 7`，TP2/PP1 |
+| `--kv-codec` | 部署值 `int8`，引擎解析为 `int8_per_token_head`，`block_size=16` | int8 相对 fp16 的质量对照未测（见 §4） |
+| 上下文长度 | 请求 `--max-context 1048576` **获批准** | KV 容量 2,354,160 tokens（15,349,227,520 B / 147,136 blocks，≈14.29 GiB）；GDN state 718,172,160 B（≈0.67 GiB） |
+| 存档条目数与体积 | 1 条目（848 tokens）：2 个 rank 文件 × 215,539,657 B = 431,079,314 B（≈411 MiB） | 目录 du 412 MiB：条目 + `chains.bin` 684 B + `adaptive.bin` 233 B + `index.bin` 83 B；条目/索引全部 0600 |
+| 保存耗时 | **1037 ms**（iter1）/ **2461 ms**（iter2） | 日志 `persist: saveall wrote 1 of 1 entries, 848 tokens, 431079314 bytes in ... ms` |
+| 恢复耗时 | 逐条 **1476 ms / 1500 ms**（`container=L1`，848 tokens，431,079,104 B） | 总计行 `persist: enabled dir=... index=1 restored=1 skipped=0`（两遍一致） |
+| TTFT（重启前 / 重启后命中） | 首请求冷 **0.0832 / 0.0851 s** → 重启后首请求 **0.0434 / 0.0472 s**（**≈ −47%**，恢复前缀命中 `cached_tokens+48`）；稳态轮冷 ~0.072 s vs 暖 ~0.022 s | 脚本每轮记录 `ttft_s=` 与 `prefix_hits+`/`cached_tokens+`；TTFT 为记录值、非脚本断言（§4 第 7 条） |
+| 冷 / 暖启动时间差 | 冷 `ready_secs` 6.95 / 6.12 s vs 暖 6.41 / 6.20 s → 差 ≤0.55 s 且方向有噪声 | 恢复 ~1.5 s 开销被权重加载掩盖，启动时间差可忽略 |
+
+**验收结论**：
+
+- **token 级一致性（生死线）达成**：2 迭代 × 6 轮，`content` 与 `reasoning` 共 24 个 diff 文件全部 0 字节（逐字节一致）；
+- 存档断言通过：`index.bin` 83 B 非零，条目文件 `6e801e4cb916ca3b.r{0,1}.bin` 各 215,539,657 B 非零；
+- 恢复断言通过：暖启动接流量前出现 `persist: enabled dir=/home/cmj/1catrt-prefix-cache index=1 restored=1 skipped=0` 与 1 条 `persist: restored` 逐条行；
+- 重启后首个请求 TTFT 低于冷启动首请求约 47%，命中恢复前缀（`prefix_hits+1 cached_tokens+48`），符合"TTFT 接近热请求"预期。
 
 ## 3. 已知局限（如实声明）
 
@@ -49,8 +55,14 @@
    尚未提交 `index.bin` 之间被杀，则下次恢复以旧 `index.bin` 为准，表现为**少恢复最近一轮**的降级
    （丢最新一轮条目，其余条目照常恢复，不报错、不阻塞启动）。
 
-## 4. 未测项
+## 4. 未测项（逐条）
 
-- 上表全部数字（GPU 占用，属部署期动作）；
-- int8 KV 相对 fp16 的质量对照（需同 prompt 集双 codec 各跑一遍）；
-- 1M 上下文在 2×V100-32GB 上的物理可行性结论（以 `plan.json` 为准）。
+1. 权重指纹为采样式——无法检出采样点外的同尺寸改动（已知局限，详见 §3 第 1 条，保留）；
+2. 无掉电/崩溃恢复保证——只保证优雅退出（详见 §3 第 2 条，保留）；
+3. `chains.bin` 与 `index.bin` 之间崩溃 → L1 少恢复一轮的安全降级（详见 §3 第 3 条，保留，未做故障注入实测）；
+4. 本次工作集全落 **L1**（`container=L1`）：L2 host-RAM 条目的 GPU 落盘/恢复路径未被 e2e 触达（单测已覆盖）；
+5. 本次为单末端短前缀存档（1 条目 / 848 tokens）：**多条目 LRU 裁剪、per-entry 5 s 超时跳条、1M 长前缀
+   （数百 MB/条）流式保存**的 GPU 实测未覆盖；
+6. `pp>1` 拒绝、sleep/wake 期间零写入仅单测覆盖，未做 GPU 实测；
+7. TTFT 为脚本记录值、非断言项（脚本只记不断言）；重启后 TTFT 更低是观测结果，回归阈值需另立基线；
+8. int8 KV 相对 fp16 的质量对照（需同 prompt 集双 codec 各跑一遍）。
