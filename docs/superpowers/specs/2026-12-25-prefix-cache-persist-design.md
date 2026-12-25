@@ -61,7 +61,15 @@ KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复
 尾部：    payload_checksum(u64, FNV-1a 64，覆盖 KV 段+状态段全部字节)
 索引：    entry_count(u32) × { name[20] | token_count(u64) | bytes(u64) | last_tick(u64)
           | tier(u8) | fingerprint(u128) } + index_checksum(u64)
+链侧车：  "ONECCHN1" | version(u32) | fingerprint(u128) | entry_count(u32)
+          × { terminal_hash(u64) | key_count(u32) | keys(u64×) | checkpoint_count(u32)
+              × { block_hash(u64) | token_count(u64) | tier(u8) | is_fork(u8)
+                  | hit_count(u64) | last_tick(u64) } } + chains_checksum(u64)
+          （rank 无关的路径级元数据：根→叶 hash 链 + 每条目的 checkpoint 目录；
+           缺失/指纹不符/校验和坏 → 仅 L1 条目按 Missing 跳过，L2/adaptive 不受影响）
 ```
+
+> 写入顺序铁律：条目文件 → `chains.bin` → `adaptive.bin` → **`index.bin` 最后**。
 
 > 校验和为自实现 FNV-1a 64（零新依赖裁决，见计划全局约束），不使用 crc32fast。
 
