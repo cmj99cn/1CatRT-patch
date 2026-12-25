@@ -99,6 +99,19 @@ fn entry_roundtrip_preserves_header_and_payload() {
         "write_entry returns total encoded byte count"
     );
 
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(
+        raw[8..12],
+        FORMAT_VERSION.to_le_bytes(),
+        "version directly follows the 8-byte magic"
+    );
+    assert_eq!(
+        raw[20..24],
+        header.block_size.to_le_bytes(),
+        "block_size precedes tier"
+    );
+    assert_eq!(raw[24], 1, "tier(u8) directly follows block_size");
+
     let (got_header, got_payload, got_checksum) =
         read_entry(&path, header.rank, header.world_size).unwrap();
     assert_header_eq(&got_header, &header);
@@ -192,7 +205,7 @@ fn entry_name_is_hash_derived_and_path_safe() {
         "unexpected error: {err}"
     );
     assert!(validate_persist_dir(Path::new("/var/tmp/pfx")).is_err());
-    assert!(validate_persist_dir(Path::new("pfx-not-in-tmp")).is_ok());
+    assert!(validate_persist_dir(Path::new("/onecatrt-persist-ok")).is_ok());
 }
 
 #[test]

@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM — Prefix-cache persist on-disk entry format and atomic file writes.
 //
-// Entry layout (all integers little-endian, header body is 89 bytes):
-//   magic: u64 ("ONECPFX1")
-//   version: u32 | rank: u32 | world_size: u32 | block_size: u32
+// Entry layout (all integers little-endian, unpadded; header body is 89 bytes):
+//   magic: u64 ("ONECPFX1") [offset 0..8]
+//   version: u32 | rank: u32 | world_size: u32 | block_size: u32 | tier: u8 (0 = L1, 1 = L2)
 //   kv_bytes_per_block: u64 | state_bytes_per_slot: u64
 //   fingerprint: u128 | token_count: u64 | block_count: u64
-//   state_slot_count: u64 | payload_bytes: u64 | tier: u8 (0 = L1, 1 = L2)
-//   header_crc: u64 (FNV-1a 64 over the preceding 89 header bytes)
-//   payload: payload_bytes bytes (KV segment followed by state segment)
+//   state_slot_count: u64 | payload_bytes: u64
+//   header_crc: u64 (FNV-1a 64 over the preceding 89 header bytes) [offset 89..97]
+//   payload: payload_bytes bytes (KV segment followed by state segment) [starts at offset 97]
 //   payload_crc: u64 (FNV-1a 64 over payload)
+//
+// Field offsets inside the header body (after the 8-byte magic): version 0, rank 4,
+// world_size 8, block_size 12, tier 16 (1 byte), kv_bytes_per_block 17,
+// state_bytes_per_slot 25, fingerprint 33, token_count 49, block_count 57,
+// state_slot_count 65, payload_bytes 73, header_crc 81 (file offsets 8..97).
 //
 // FNV-1a 64 is implemented locally to keep onecat-kv dependency-free (std + anyhow only).
 
@@ -262,6 +267,7 @@ fn encode_header(header: &EntryHeader) -> Result<Vec<u8>> {
     encoded.extend_from_slice(&header.rank.to_le_bytes());
     encoded.extend_from_slice(&header.world_size.to_le_bytes());
     encoded.extend_from_slice(&header.block_size.to_le_bytes());
+    encoded.push(tier_to_byte(header.tier));
     encoded.extend_from_slice(&header.kv_bytes_per_block.to_le_bytes());
     encoded.extend_from_slice(&header.state_bytes_per_slot.to_le_bytes());
     encoded.extend_from_slice(&header.fingerprint.to_le_bytes());
@@ -269,7 +275,6 @@ fn encode_header(header: &EntryHeader) -> Result<Vec<u8>> {
     encoded.extend_from_slice(&header.block_count.to_le_bytes());
     encoded.extend_from_slice(&header.state_slot_count.to_le_bytes());
     encoded.extend_from_slice(&header.payload_bytes.to_le_bytes());
-    encoded.push(tier_to_byte(header.tier));
     let header_crc = checksum(&encoded);
     encoded.extend_from_slice(&header_crc.to_le_bytes());
     Ok(encoded)
@@ -327,7 +332,7 @@ pub fn read_entry(
     }
 
     let tier_byte = *bytes
-        .get(88)
+        .get(24)
         .ok_or_else(|| anyhow!("truncated entry header while reading tier"))?;
     let header = EntryHeader {
         version,
@@ -335,13 +340,13 @@ pub fn read_entry(
         world_size: read_u32(&bytes, 16, "world_size")?,
         block_size: read_u32(&bytes, 20, "block_size")?,
         tier: tier_from_byte(tier_byte)?,
-        kv_bytes_per_block: read_u64(&bytes, 24, "kv_bytes_per_block")?,
-        state_bytes_per_slot: read_u64(&bytes, 32, "state_bytes_per_slot")?,
-        fingerprint: u128::from_le_bytes(read_fixed::<16>(&bytes, 40, "fingerprint")?),
-        token_count: read_u64(&bytes, 56, "token_count")?,
-        block_count: read_u64(&bytes, 64, "block_count")?,
-        state_slot_count: read_u64(&bytes, 72, "state_slot_count")?,
-        payload_bytes: read_u64(&bytes, 80, "payload_bytes")?,
+        kv_bytes_per_block: read_u64(&bytes, 25, "kv_bytes_per_block")?,
+        state_bytes_per_slot: read_u64(&bytes, 33, "state_bytes_per_slot")?,
+        fingerprint: u128::from_le_bytes(read_fixed::<16>(&bytes, 41, "fingerprint")?),
+        token_count: read_u64(&bytes, 57, "token_count")?,
+        block_count: read_u64(&bytes, 65, "block_count")?,
+        state_slot_count: read_u64(&bytes, 73, "state_slot_count")?,
+        payload_bytes: read_u64(&bytes, 81, "payload_bytes")?,
     };
 
     if header.rank != expect_rank {
