@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use onecat_kv::persist::format::{
-    cleanup_tmp, ensure_dir, entry_file_name, entry_name, write_entry,
+    EntryStreamWriter, cleanup_tmp, ensure_dir, entry_file_name, entry_name,
 };
 use onecat_kv::persist::index::{IndexRecord, write_index};
 use onecat_kv::persist::plan::{EntryManifest, SkipReason};
@@ -261,16 +261,35 @@ fn plan_save_entries(
 // Per-rank save body (real GPU worker and fake tests share this exact code path).
 // ---------------------------------------------------------------------------
 
-/// Host byte source for one rank's persist payload segments.
+/// Host byte source for one rank's persist payload segments. `emit` receives each payload
+/// chunk in segment order (L1 blocks → L2 blocks → L1 states → L2 states) and appends it
+/// straight to the tmp file, so no implementation may buffer its full payload: the save
+/// path's peak RAM must stay independent of the entry size.
 pub(super) trait RankPersistSource {
-    /// Concatenated serialized bytes of the listed L1 blocks, in order (D2H via staging).
-    fn read_l1_blocks(&mut self, blocks: &[i32], out: &mut Vec<u8>) -> Result<()>;
-    /// Concatenated serialized GDN checkpoint slot bytes for GPU-resident checkpoints.
-    fn read_l1_states(&mut self, slots: &[i32], out: &mut Vec<u8>) -> Result<()>;
-    /// Concatenated serialized KV bytes of the listed L2 host slots (memcpy, zero DMA).
-    fn read_l2_blocks(&mut self, slot_ids: &[usize], out: &mut Vec<u8>) -> Result<()>;
-    /// Concatenated host GDN snapshot bytes of the listed L2 slots (memcpy, zero DMA).
-    fn read_l2_states(&mut self, slot_ids: &[usize], out: &mut Vec<u8>) -> Result<()>;
+    /// Serialized bytes of the listed L1 blocks, in order (D2H via the pinned staging buffer).
+    fn read_l1_blocks(
+        &mut self,
+        blocks: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()>;
+    /// Serialized GDN checkpoint slot bytes for GPU-resident checkpoints.
+    fn read_l1_states(
+        &mut self,
+        slots: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()>;
+    /// Serialized KV bytes of the listed L2 host slots, one chunk per slot (slab view).
+    fn read_l2_blocks(
+        &mut self,
+        slot_ids: &[usize],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()>;
+    /// Host GDN snapshot bytes of the listed L2 slots, one chunk per slot (buffer view).
+    fn read_l2_states(
+        &mut self,
+        slot_ids: &[usize],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()>;
 }
 
 fn write_rank_entry(
@@ -297,25 +316,32 @@ fn write_rank_entry(
             state_slot_count,
             payload_bytes,
         };
-        let mut payload = Vec::new();
-        src.read_l1_blocks(&entry.blocks, &mut payload)?;
-        src.read_l2_blocks(&entry.l2_slots, &mut payload)?;
-        src.read_l1_states(&entry.gdn_gpu_slots, &mut payload)?;
-        src.read_l2_states(&entry.gdn_l2_slots, &mut payload)?;
-        let expected = usize::try_from(payload_bytes)
-            .map_err(|_| anyhow!("persist entry payload exceeds addressable memory"))?;
-        if payload.len() != expected {
-            bail!(
-                "persist entry {} produced {} bytes, expected {expected}",
-                entry_name(entry.terminal_hash),
-                payload.len()
-            );
-        }
-        write_entry(
+        // Streaming commit: chunks append straight to `<name>.tmp` (incremental FNV in
+        // the writer), so nothing here ever holds more than one chunk.
+        let mut writer = EntryStreamWriter::begin(
             &job.dir.join(entry_file_name(entry.terminal_hash, rank)),
             &header,
-            &payload,
-        )
+        )?;
+        let mut emitted = 0u64;
+        {
+            let mut emit = |chunk: &[u8]| -> Result<()> {
+                writer.write_payload(chunk)?;
+                emitted = emitted.saturating_add(chunk.len() as u64);
+                Ok(())
+            };
+            src.read_l1_blocks(&entry.blocks, &mut emit)?;
+            src.read_l2_blocks(&entry.l2_slots, &mut emit)?;
+            src.read_l1_states(&entry.gdn_gpu_slots, &mut emit)?;
+            src.read_l2_states(&entry.gdn_l2_slots, &mut emit)?;
+        }
+        if emitted != payload_bytes {
+            bail!(
+                "persist entry {} produced {} bytes, expected {payload_bytes}",
+                entry_name(entry.terminal_hash),
+                emitted
+            );
+        }
+        writer.finish()
     };
     build().map_err(|err| {
         warn!(
@@ -399,13 +425,12 @@ impl<'a> GpuRankPersistSource<'a> {
         })
     }
 
-    fn flush(&mut self, used: usize, out: &mut Vec<u8>) -> Result<()> {
+    fn flush(&mut self, used: usize, emit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         if used == 0 {
             return Ok(());
         }
         self.dma.sync()?;
-        out.extend_from_slice(&self.staging.as_slice()[..used]);
-        Ok(())
+        emit(&self.staging.as_slice()[..used])
     }
 
     fn unit_guard(unit: usize, units: usize, what: &str) -> Result<()> {
@@ -424,14 +449,20 @@ impl<'a> GpuRankPersistSource<'a> {
         Ok(())
     }
 
-    fn pump<F>(&mut self, units: usize, unit: usize, out: &mut Vec<u8>, mut issue: F) -> Result<()>
+    fn pump<F>(
+        &mut self,
+        units: usize,
+        unit: usize,
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+        mut issue: F,
+    ) -> Result<()>
     where
         F: FnMut(HostMutPtr, OnecatStream, &Event) -> Result<usize>,
     {
         let mut used = 0usize;
         for index in 0..units {
             if used + unit > STAGING_BYTES_PER_RANK {
-                self.flush(used, out)?;
+                self.flush(used, emit)?;
                 used = 0;
             }
             let dst = self.staging.as_host_mut_ptr().byte_add(used);
@@ -442,19 +473,23 @@ impl<'a> GpuRankPersistSource<'a> {
             }
             used += unit;
         }
-        self.flush(used, out)
+        self.flush(used, emit)
     }
 }
 
 impl RankPersistSource for GpuRankPersistSource<'_> {
-    fn read_l1_blocks(&mut self, blocks: &[i32], out: &mut Vec<u8>) -> Result<()> {
+    fn read_l1_blocks(
+        &mut self,
+        blocks: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         Self::unit_guard(self.kv_bytes_per_block, blocks.len(), "KV block")?;
         let runner = self.runner;
         let mut offset = 0usize;
         self.pump(
             blocks.len(),
             self.kv_bytes_per_block,
-            out,
+            emit,
             |dst, stream, ev| {
                 let block = blocks[offset];
                 offset += 1;
@@ -463,14 +498,18 @@ impl RankPersistSource for GpuRankPersistSource<'_> {
         )
     }
 
-    fn read_l1_states(&mut self, slots: &[i32], out: &mut Vec<u8>) -> Result<()> {
+    fn read_l1_states(
+        &mut self,
+        slots: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         Self::unit_guard(self.state_bytes_per_slot, slots.len(), "GDN slot")?;
         let runner = self.runner;
         let mut offset = 0usize;
         self.pump(
             slots.len(),
             self.state_bytes_per_slot,
-            out,
+            emit,
             |dst, stream, ev| {
                 let slot = slots[offset];
                 offset += 1;
@@ -479,24 +518,32 @@ impl RankPersistSource for GpuRankPersistSource<'_> {
         )
     }
 
-    fn read_l2_blocks(&mut self, slot_ids: &[usize], out: &mut Vec<u8>) -> Result<()> {
+    fn read_l2_blocks(
+        &mut self,
+        slot_ids: &[usize],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let host = self.host.ok_or_else(|| {
             anyhow!(
                 "save job contains L2 entries but this rank never allocated a host HiCache slab"
             )
         })?;
         for &slot in slot_ids {
-            host.persist_copy_l2_kv(slot, out)?;
+            emit(host.persist_l2_kv_view(slot)?)?;
         }
         Ok(())
     }
 
-    fn read_l2_states(&mut self, slot_ids: &[usize], out: &mut Vec<u8>) -> Result<()> {
+    fn read_l2_states(
+        &mut self,
+        slot_ids: &[usize],
+        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let host = self.host.ok_or_else(|| {
             anyhow!("save job contains L2 GDN states but this rank never allocated a host slab")
         })?;
         for &slot in slot_ids {
-            host.persist_copy_l2_gdn(slot, out)?;
+            emit(host.persist_l2_gdn_view(slot)?)?;
         }
         Ok(())
     }
@@ -671,11 +718,11 @@ fn finish_report(
     }
 }
 
-/// Persist-side views into the pinned L2 slab (memcpy, zero DMA — the bytes already live in
-/// host memory), so `run_rank_save` can stage L2 entries without touching the GPU.
+/// Persist-side views into the pinned L2 slab (zero copy, zero DMA — the bytes already live
+/// in host memory), so `run_rank_save` can append L2 chunks straight to the tmp file.
 impl RankHiCacheHost {
-    /// Appends the host KV bytes of one L2 slot to `out` for prefix-cache persist.
-    pub(super) fn persist_copy_l2_kv(&self, slot_id: usize, out: &mut Vec<u8>) -> Result<()> {
+    /// Host KV bytes of one L2 slot as a slab view for prefix-cache persist.
+    pub(super) fn persist_l2_kv_view(&self, slot_id: usize) -> Result<&[u8]> {
         let len = self.kv_block_bytes;
         let start = slot_id
             .checked_mul(len)
@@ -683,23 +730,19 @@ impl RankHiCacheHost {
         let end = start
             .checked_add(len)
             .ok_or_else(|| anyhow!("persist L2 slot {slot_id} range overflow"))?;
-        let bytes = self
-            .kv_slab
+        self.kv_slab
             .as_slice()
             .get(start..end)
-            .ok_or_else(|| anyhow!("persist L2 slot {slot_id} exceeds the host slab"))?;
-        out.extend_from_slice(bytes);
-        Ok(())
+            .ok_or_else(|| anyhow!("persist L2 slot {slot_id} exceeds the host slab"))
     }
 
-    /// Appends the host GDN snapshot bytes of one L2 slot to `out` for prefix-cache persist.
-    pub(super) fn persist_copy_l2_gdn(&self, slot_id: usize, out: &mut Vec<u8>) -> Result<()> {
+    /// Host GDN snapshot bytes of one L2 slot as a buffer view for prefix-cache persist.
+    pub(super) fn persist_l2_gdn_view(&self, slot_id: usize) -> Result<&[u8]> {
         let buf = self
             .gdn_bufs
             .get(&slot_id)
             .ok_or_else(|| anyhow!("persist L2 slot {slot_id} has no host GDN snapshot"))?;
-        out.extend_from_slice(buf.as_slice());
-        Ok(())
+        Ok(buf.as_slice())
     }
 }
 

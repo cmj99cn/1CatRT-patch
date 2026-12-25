@@ -106,6 +106,10 @@ pub(super) fn fake_bytes(id: u64) -> Vec<u8> {
 pub(super) struct FakeSource {
     fail_blocks: HashSet<i32>,
     requested: Arc<Mutex<Vec<i32>>>,
+    // Streaming probe: (tmp path of the entry under test, tmp size after each emitted
+    // chunk). Records what the file on disk looks like WHILE the source is still
+    // producing chunks — the structural pin for streaming (no whole-entry buffering).
+    probe: Option<(PathBuf, Arc<Mutex<Vec<u64>>>)>,
 }
 
 impl FakeSource {
@@ -113,23 +117,52 @@ impl FakeSource {
         Self {
             fail_blocks: fail_blocks.into_iter().collect(),
             requested: Arc::new(Mutex::new(Vec::new())),
+            probe: None,
         }
+    }
+
+    pub(super) fn with_probe(mut self, tmp: PathBuf, sizes: Arc<Mutex<Vec<u64>>>) -> Self {
+        self.probe = Some((tmp, sizes));
+        self
+    }
+
+    fn emit_chunk(
+        &mut self,
+        chunk: &[u8],
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        emit(chunk)?;
+        if let Some((tmp, sizes)) = &self.probe {
+            sizes
+                .lock()
+                .unwrap()
+                .push(fs::metadata(tmp).map(|m| m.len()).unwrap_or(0));
+        }
+        Ok(())
     }
 }
 
 impl RankPersistSource for FakeSource {
-    fn read_l1_blocks(&mut self, blocks: &[i32], out: &mut Vec<u8>) -> anyhow::Result<()> {
+    fn read_l1_blocks(
+        &mut self,
+        blocks: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         for &block in blocks {
             if self.fail_blocks.contains(&block) {
                 anyhow::bail!("fake D2H failure on block {block}");
             }
             self.requested.lock().unwrap().push(block);
-            out.extend_from_slice(&fake_bytes(u64::from(block as u32)));
+            self.emit_chunk(&fake_bytes(u64::from(block as u32)), emit)?;
         }
         Ok(())
     }
 
-    fn read_l1_states(&mut self, slots: &[i32], _out: &mut Vec<u8>) -> anyhow::Result<()> {
+    fn read_l1_states(
+        &mut self,
+        slots: &[i32],
+        _emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             slots.is_empty(),
             "fake runner advertises no GDN state ({slots:?})"
@@ -137,14 +170,22 @@ impl RankPersistSource for FakeSource {
         Ok(())
     }
 
-    fn read_l2_blocks(&mut self, slot_ids: &[usize], out: &mut Vec<u8>) -> anyhow::Result<()> {
+    fn read_l2_blocks(
+        &mut self,
+        slot_ids: &[usize],
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         for &slot in slot_ids {
-            out.extend_from_slice(&fake_bytes(slot as u64));
+            self.emit_chunk(&fake_bytes(slot as u64), emit)?;
         }
         Ok(())
     }
 
-    fn read_l2_states(&mut self, slot_ids: &[usize], _out: &mut Vec<u8>) -> anyhow::Result<()> {
+    fn read_l2_states(
+        &mut self,
+        slot_ids: &[usize],
+        _emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             slot_ids.is_empty(),
             "fake host slab advertises no GDN state ({slot_ids:?})"

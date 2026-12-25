@@ -19,7 +19,7 @@
 // FNV-1a 64 is implemented locally to keep onecat-kv dependency-free (std + anyhow only).
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -434,4 +434,131 @@ pub fn write_entry(path: &Path, header: &EntryHeader, payload: &[u8]) -> Result<
     bytes.extend_from_slice(&payload_crc.to_le_bytes());
     write_atomic(path, &bytes)?;
     Ok(bytes.len() as u64)
+}
+
+/// Streaming counterpart of [`write_entry`] for payloads too large to materialize:
+/// chunks append directly to `<path>.tmp` (FNV-1a folds incrementally, so the running
+/// state is exact), and `finish` appends the crc trailer, fsyncs, and renames — files
+/// are byte-identical to [`write_entry`] with the same tmp+rename atomicity and the
+/// same `0600` mode. Dropping an unfinished writer removes its `.tmp`, so a failed
+/// entry never leaves a partial file (mirrors `write_atomic` failure cleanup).
+/// Process-side memory stays O(chunk): nothing scales with the payload size.
+pub struct EntryStreamWriter {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    file: Option<File>,
+    header: EntryHeader,
+    payload_len: u64,
+    crc: u64,
+}
+
+impl EntryStreamWriter {
+    /// Validates the header exactly like [`write_entry`] and opens the tmp sibling with
+    /// the encoded header already written.
+    pub fn begin(path: &Path, header: &EntryHeader) -> Result<Self> {
+        if header.version != FORMAT_VERSION {
+            bail!(
+                "unsupported entry version: expected {FORMAT_VERSION}, got {}",
+                header.version
+            );
+        }
+        let tmp_path = tmp_sibling_path(path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set permissions on {}", tmp_path.display()))?;
+        file.write_all(&encode_header(header)?)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        Ok(Self {
+            tmp_path,
+            final_path: path.to_path_buf(),
+            file: Some(file),
+            header: header.clone(),
+            payload_len: 0,
+            crc: FNV_OFFSET_BASIS,
+        })
+    }
+
+    /// Appends one payload chunk to the tmp file, folding it into the running FNV-1a
+    /// checksum. Composition: folding chunks in order reproduces `checksum` of the
+    /// concatenated payload exactly.
+    pub fn write_payload(&mut self, chunk: &[u8]) -> Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| anyhow!("entry writer already finished"))?;
+        for &byte in chunk {
+            self.crc ^= u64::from(byte);
+            self.crc = self.crc.wrapping_mul(FNV_PRIME);
+        }
+        self.payload_len = self
+            .payload_len
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| anyhow!("entry payload length exceeds u64"))?;
+        file.write_all(chunk)
+            .with_context(|| format!("failed to write temp file {}", self.tmp_path.display()))
+    }
+
+    /// Verifies the emitted length against the header, appends the crc trailer, fsyncs,
+    /// and renames tmp onto the final path. Returns the total bytes of the committed file.
+    pub fn finish(mut self) -> Result<u64> {
+        let outcome = self.finish_inner();
+        if outcome.is_err() {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+        outcome
+    }
+
+    fn finish_inner(&mut self) -> Result<u64> {
+        if self.header.payload_bytes != self.payload_len {
+            bail!(
+                "entry header payload_bytes {} does not match payload length {}",
+                self.header.payload_bytes,
+                self.payload_len
+            );
+        }
+        let segment_total = expected_payload_bytes(&self.header)?;
+        if segment_total != self.payload_len {
+            bail!(
+                "entry payload length {} does not match header segments total {segment_total} bytes",
+                self.payload_len
+            );
+        }
+        let crc = self.crc;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| anyhow!("entry writer already finished"))?;
+        file.write_all(&crc.to_le_bytes())
+            .with_context(|| format!("failed to write temp file {}", self.tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync temp file {}", self.tmp_path.display()))?;
+        drop(self.file.take());
+        fs::rename(&self.tmp_path, &self.final_path).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                self.tmp_path.display(),
+                self.final_path.display()
+            )
+        })?;
+        HEADER_LEN
+            .checked_add(usize::try_from(self.payload_len).unwrap_or(usize::MAX))
+            .and_then(|value| value.checked_add(TRAILER_LEN))
+            .map(|value| value as u64)
+            .ok_or_else(|| anyhow!("entry total size overflow"))
+    }
+}
+
+impl Drop for EntryStreamWriter {
+    fn drop(&mut self) {
+        // Abandoned (errored) entry: never leave a partial `.tmp` behind.
+        if self.file.take().is_some() {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
