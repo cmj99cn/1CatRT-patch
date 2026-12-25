@@ -4,11 +4,13 @@
 use std::time::Duration;
 
 pub mod format;
+pub mod index;
 
 pub use format::{
     checksum, cleanup_tmp, ensure_dir, entry_file_name, entry_name, read_entry,
     validate_persist_dir, write_atomic, write_entry,
 };
+pub use index::{IndexRecord, index_path, read_index, write_index};
 
 pub const ENTRY_MAGIC: u64 = u64::from_le_bytes(*b"ONECPFX1");
 pub const INDEX_MAGIC: u64 = u64::from_le_bytes(*b"ONECIDX1");

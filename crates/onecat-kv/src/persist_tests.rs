@@ -255,3 +255,143 @@ fn write_atomic_keeps_old_file_on_write_failure() {
     assert!(tmp_files.is_empty(), "leftover tmp files: {tmp_files:?}");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+fn sample_index_record(name_hash: u64, last_tick: u64, tier: Tier) -> IndexRecord {
+    IndexRecord {
+        name: entry_file_name(name_hash, 0),
+        token_count: 32 + last_tick,
+        bytes: 1024 + last_tick * 16,
+        last_tick,
+        tier,
+        fingerprint: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+    }
+}
+
+#[test]
+fn index_missing_means_empty_cold_start() {
+    let dir = TestDir::new("index-missing");
+    assert_eq!(
+        read_index(dir.path()).unwrap(),
+        Vec::<IndexRecord>::new(),
+        "missing index.bin must read as an empty cold-start index"
+    );
+    assert_eq!(index_path(dir.path()), dir.path().join("index.bin"));
+}
+
+#[test]
+fn index_empty_roundtrip_writes_file() {
+    let dir = TestDir::new("index-empty");
+    write_index(dir.path(), &[]).unwrap();
+    assert!(
+        index_path(dir.path()).exists(),
+        "writing an empty index must still create index.bin"
+    );
+    assert_eq!(read_index(dir.path()).unwrap(), Vec::<IndexRecord>::new());
+}
+
+#[test]
+fn index_roundtrip_sorted_by_last_tick_desc() {
+    let dir = TestDir::new("index-roundtrip");
+    let mut records = vec![
+        sample_index_record(0x1111, 10, Tier::L1),
+        sample_index_record(0x3333, 30, Tier::L2),
+        sample_index_record(0x2222, 20, Tier::L1),
+    ];
+    records[1].fingerprint = 0xffff_ffff_ffff_ffff_0000_0000_0000_0001;
+
+    write_index(dir.path(), &records).unwrap();
+
+    let got = read_index(dir.path()).unwrap();
+    assert_eq!(got.len(), 3);
+    let ticks: Vec<u64> = got.iter().map(|record| record.last_tick).collect();
+    assert_eq!(ticks, vec![30, 20, 10], "index is stored most recent first");
+
+    let mut expected = records;
+    expected.sort_by_key(|record| std::cmp::Reverse(record.last_tick));
+    assert_eq!(got, expected, "all record fields must round-trip");
+}
+
+#[test]
+fn index_corruption_detected() {
+    let dir = TestDir::new("index-corrupt");
+    let records = vec![
+        sample_index_record(0xaaaa, 5, Tier::L1),
+        sample_index_record(0xbbbb, 7, Tier::L2),
+    ];
+    write_index(dir.path(), &records).unwrap();
+
+    let path = index_path(dir.path());
+    let mut bytes = fs::read(&path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(&path, &bytes).unwrap();
+
+    let err = read_index(dir.path()).unwrap_err().to_string();
+    assert!(
+        err.to_lowercase().contains("checksum"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn index_rejects_unsupported_magic() {
+    let dir = TestDir::new("index-magic");
+    write_index(dir.path(), &[sample_index_record(0xcccc, 1, Tier::L1)]).unwrap();
+
+    let path = index_path(dir.path());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&path, &bytes).unwrap();
+
+    let err = read_index(dir.path()).unwrap_err().to_string();
+    assert!(
+        err.to_lowercase().contains("magic"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn index_rejects_unsupported_version() {
+    let dir = TestDir::new("index-version");
+    write_index(dir.path(), &[sample_index_record(0xdddd, 2, Tier::L2)]).unwrap();
+
+    let path = index_path(dir.path());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8..12].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let err = read_index(dir.path()).unwrap_err().to_string();
+    assert!(
+        err.to_lowercase().contains("version"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn index_atomic_replace_keeps_previous_on_failure() {
+    let dir = TestDir::new("index-atomic-fail");
+    let old_records = vec![
+        sample_index_record(0xeeee, 4, Tier::L1),
+        sample_index_record(0xffff, 9, Tier::L2),
+    ];
+    write_index(dir.path(), &old_records).unwrap();
+    let old_bytes = fs::read(index_path(dir.path())).unwrap();
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let new_records = vec![sample_index_record(0x1234, 99, Tier::L2)];
+    let result = write_index(dir.path(), &new_records);
+    assert!(result.is_err(), "write into read-only dir must fail");
+
+    assert_eq!(fs::read(index_path(dir.path())).unwrap(), old_bytes);
+    let mut expected = old_records;
+    expected.sort_by_key(|record| std::cmp::Reverse(record.last_tick));
+    assert_eq!(read_index(dir.path()).unwrap(), expected);
+
+    let tmp_files: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_files.is_empty(), "leftover tmp files: {tmp_files:?}");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+}
