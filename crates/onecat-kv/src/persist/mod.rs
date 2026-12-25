@@ -6,6 +6,7 @@ use std::time::Duration;
 pub mod fingerprint;
 pub mod format;
 pub mod index;
+pub mod plan;
 
 pub use fingerprint::{
     FingerprintConfig, Fnv1a128, Role, build_fingerprint, combine, config_fingerprint, sample_file,
@@ -16,6 +17,10 @@ pub use format::{
     validate_persist_dir, write_atomic, write_entry,
 };
 pub use index::{IndexRecord, index_path, read_index, write_index};
+pub use plan::{
+    Capacity, Container, EntryManifest, RestorePlan, RestorePlanItem, SaveManifest, SkipReason,
+    build_save_manifest, plan_restore,
+};
 
 pub const ENTRY_MAGIC: u64 = u64::from_le_bytes(*b"ONECPFX1");
 pub const INDEX_MAGIC: u64 = u64::from_le_bytes(*b"ONECIDX1");

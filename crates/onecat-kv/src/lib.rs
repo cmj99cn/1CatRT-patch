@@ -21,9 +21,9 @@ pub use hicache::{
 };
 pub use pd_reserve::RemoteReserveResult;
 pub use prefix_state::{
-    CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixCacheStats, RadixEvictionPolicy,
-    SparseCheckpointPolicy,
+    CheckpointRecord, CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics,
+    HybridCheckpointLevel, HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixCacheStats,
+    RadixEvictionPolicy, SparseCheckpointPolicy,
 };
 pub use ssm_pool::GdnStatePool;
 pub use unified_radix::{
