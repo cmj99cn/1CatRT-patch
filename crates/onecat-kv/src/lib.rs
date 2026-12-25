@@ -5,6 +5,7 @@ pub mod block_pool;
 pub mod hicache;
 mod hicache_pool;
 mod pd_reserve;
+pub mod persist;
 mod prefix_policy;
 pub mod prefix_state;
 pub mod ssm_pool;
