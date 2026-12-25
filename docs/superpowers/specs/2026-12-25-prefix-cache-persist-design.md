@@ -57,7 +57,7 @@ L1 条目 H2D 到新分配物理块/slot 并 adopt 进 radix 树 + 注册 checkp
           | state_slot_count(u64) | payload_bytes(u64)
           | header_checksum(u64, 自实现 FNV-1a 64，覆盖此前所有头部字节)
 KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复用现成 D2H/H2D 例程）
-状态段：   state_slot_count × state_bytes_per_slot + checkpoint 目录（block_hash, token_count, tier, last_tick）
+状态段：   state_slot_count × state_bytes_per_slot（纯字节，无内嵌目录；checkpoint 目录只存链侧车 chains.bin，见下）
 尾部：    payload_checksum(u64, FNV-1a 64，覆盖 KV 段+状态段全部字节)
 索引：    entry_count(u32) × { name[20] | token_count(u64) | bytes(u64) | last_tick(u64)
           | tier(u8) | fingerprint(u128) } + index_checksum(u64)

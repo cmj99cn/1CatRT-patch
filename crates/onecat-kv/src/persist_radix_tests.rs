@@ -4,7 +4,9 @@
 // `HybridPrefixCache` checkpoint restore/claim/release contract.
 
 use crate::block_pool::PagedKvPool;
-use crate::prefix_state::{CheckpointRecord, CheckpointTier, HybridPrefixCache, HybridStateKind};
+use crate::prefix_state::{
+    CheckpointRecord, CheckpointTier, HybridPrefixCache, HybridStateKind, RadixEvictionPolicy,
+};
 use crate::unified_radix::{PrefixKey, UnifiedRadixCache};
 
 #[test]
@@ -359,4 +361,72 @@ fn checkpoint_snapshot_keeps_tier_and_tick() {
     let restored_periodic = dst.get(0x10).unwrap();
     assert_eq!(restored_periodic.tier, CheckpointTier::Periodic);
     assert_eq!(restored_periodic.lru_tick, periodic.last_tick);
+}
+
+// Final-review blocker: `restore_checkpoint` backfilled `entry.lru_tick = rec.last_tick`
+// without advancing the live `self.tick`, so after a restart every fresh checkpoint started
+// at tick 1..N while restored entries carried ticks from the old process (tens of
+// thousands). `evict_one_by_cost` picks the *smallest* tick, so fresh entries were evicted
+// first and restored entries became effectively immortal -- an exact inversion of LRU.
+#[test]
+fn restore_checkpoint_advances_tick_so_restored_entries_evict_first() {
+    // 3 GDN slots but max_entries=2: after restore + one insert, the next insert must evict.
+    let mut cache = HybridPrefixCache::new(10, 3, 2, 0);
+    let restored = CheckpointRecord {
+        block_hash: 0xF00D_0001,
+        token_count: 2048,
+        tier: CheckpointTier::Endpoint,
+        is_fork: false,
+        hit_count: 4,
+        last_tick: 50_000, // long-lived entry from the previous process lifetime
+    };
+    cache.restore_checkpoint(&restored, 10).unwrap();
+    assert_eq!(cache.get(restored.block_hash).unwrap().lru_tick, 50_000);
+
+    let fresh_slot = cache.alloc_checkpoint_slot().unwrap();
+    cache.insert_checkpoint(0xA1, 2048, HybridStateKind::GdnSlot(fresh_slot));
+    let fresh_tick = cache.get(0xA1).unwrap().lru_tick;
+    assert!(
+        fresh_tick > 50_000,
+        "post-restore inserts must out-tick restored entries, got fresh_tick={fresh_tick}"
+    );
+
+    // Eviction order under `lru`: the restored entry is the *oldest* and must die first.
+    cache.set_eviction_policy(RadixEvictionPolicy::Lru);
+    let newer_slot = cache.alloc_checkpoint_slot().unwrap();
+    let evicted = cache.insert_checkpoint(0xB2, 2048, HybridStateKind::GdnSlot(newer_slot));
+    assert_eq!(
+        evicted,
+        vec![HybridStateKind::GdnSlot(10)],
+        "restored (oldest) entry must be the eviction victim, not the fresh one"
+    );
+    assert!(!cache.contains(restored.block_hash));
+    assert!(cache.contains(0xA1) && cache.contains(0xB2));
+}
+
+// Same-batch item (final-review finding 7): `hit_count` backfill after restore left
+// `cost_priority` at the insert-time value computed with `hit_count = 1`, so restored hot
+// forks were ranked as cold under the default `state_cost` policy. Recompute it from the
+// restored metadata at the backfill site.
+#[test]
+fn restore_checkpoint_recomputes_cost_priority_from_restored_meta() {
+    use crate::prefix_policy::prefill_cost_units;
+
+    let mut cache = HybridPrefixCache::new_gdn(10, 2);
+    let hot_fork = CheckpointRecord {
+        block_hash: 0xF00D_0002,
+        token_count: 2048,
+        tier: CheckpointTier::Endpoint,
+        is_fork: true,
+        hit_count: 8,
+        last_tick: 60_000,
+    };
+    cache.restore_checkpoint(&hot_fork, 10).unwrap();
+    let entry = cache.get(hot_fork.block_hash).unwrap();
+    assert_eq!(entry.hit_count, 8);
+    assert_eq!(
+        entry.cost_priority,
+        prefill_cost_units(2048, true, 8),
+        "cost_priority must be recomputed with the restored hit_count, not insert-time 1"
+    );
 }

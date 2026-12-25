@@ -875,6 +875,19 @@ impl HybridPrefixCache {
         }
         entry.lru_tick = rec.last_tick;
         entry.hit_count = u32::try_from(rec.hit_count).unwrap_or(u32::MAX);
+        // A restored tick larger than the live clock must lift it, or every post-restart
+        // insert starts at tick 1..N and `evict_one_by_cost` (smallest tick first) would
+        // evict fresh entries while restored ones turn immortal -- an LRU inversion.
+        self.tick = self.tick.max(rec.last_tick);
+        // Recompute the FlashStates rank from the restored metadata: the insert-time value
+        // was built with `hit_count = 1`, which would rank a restored hot fork as cold
+        // under `state_cost`. Mirrors the replace-branch formula above.
+        let clock = self.aging_clock;
+        entry.cost_priority = if entry.tier == CheckpointTier::Superseded {
+            clock
+        } else {
+            clock + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count)
+        };
         Ok(())
     }
 
