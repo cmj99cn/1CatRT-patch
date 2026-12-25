@@ -171,7 +171,7 @@ onecat serve \
   --hicache-gb 32 \
   --schedule-policy lpm \
   --prefix-cache-persist ~/1catrt-prefix-cache \
-  --host 0.0.0.0 --port 9001
+  --host 0.0.0.0 --port 9011
 ```
 
 > 1M 上下文与 `--hicache-gb` 属于部署配置，与本功能解耦：持久化只负责存/读，不参与上下文容量。

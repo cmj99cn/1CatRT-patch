@@ -24,6 +24,8 @@
   `cargo test --manifest-path crates/Cargo.toml --workspace --locked`。
 - 存档目录硬约束：路径落在 `/tmp`、`/var/tmp` 或 `$TMPDIR` 之下 → 启动即拒绝；原子写的中间文件只写在目标目录内（`<name>.tmp` → `fsync` → `rename`），**不使用系统临时目录**。
 - 默认关闭：不传 `--prefix-cache-persist` 时不得创建目录、不得发控制命令、不得写任何文件。
+- **端口硬约束（Owner 指令 2026-12-25）**：任何测试/部署**不得使用 9001、9002、9003 端口**
+  （被 Strata 服务链占用：9001 模型后端、9002 CPU 备援）。部署与 e2e 一律用 `--port 9011`。
 
 ## 审查重点（Review Focus）
 
