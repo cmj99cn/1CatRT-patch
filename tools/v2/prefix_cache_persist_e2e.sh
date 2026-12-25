@@ -212,7 +212,9 @@ assert_restore() { # $1 = iteration dir, $2 = warm serve log (BEFORE any traffic
   grep -Eq 'persist: (restored |enabled dir=)' "$log" ||
     die "warm start logged no 'persist: restored' / 'persist: enabled dir=' line before traffic"
   { grep -o 'persist: enabled dir=.*' "$log" || true; } | tail -n 1 | tee -a "$summary"
-  echo "restored_entry_lines=$(grep -c 'persist: restored ' "$log" || true)" | tee -a "$summary"
+  # Entry names are 16-hex (persist/format.rs), so the class only counts per-entry
+  # 'persist: restored <hash> tokens=' lines, not the warn-only no-anchor variant.
+  echo "restored_entry_lines=$(grep -c 'persist: restored [0-9a-f]' "$log" || true)" | tee -a "$summary"
 }
 
 for ((iter = 1; iter <= loops; iter++)); do
