@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::block_pool::PagedKvPool;
+use crate::prefix_state::{CheckpointRecord, CheckpointTier, HybridPrefixCache, HybridStateKind};
 use crate::unified_radix::{PrefixKey, UnifiedRadixCache};
 
 use std::fs;
@@ -690,4 +691,100 @@ fn persist_reserve_blocks_failure_releases_partial_allocation() {
     pool.persist_release_blocks(&first);
     assert_eq!(pool.free_blocks(), 3);
     assert!(pool.blocks.iter().all(|blk| blk.ref_count == 0));
+}
+
+#[test]
+fn checkpoint_snapshot_roundtrip_restores_longest_prefix_hit() {
+    let empty = HybridPrefixCache::new_gdn(0, 2);
+    assert!(empty.snapshot_checkpoints().is_empty());
+
+    let mut src = HybridPrefixCache::new_gdn(0, 4);
+    let slot = src.alloc_checkpoint_slot().unwrap();
+    let hash = 0xC0FF_EE01;
+    src.insert_checkpoint(hash, 512, HybridStateKind::GdnSlot(slot));
+    let snapshot = src.snapshot_checkpoints();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].block_hash, hash);
+    assert_eq!(snapshot[0].token_count, 512);
+
+    let mut dst = HybridPrefixCache::new_gdn(10, 2);
+    dst.restore_checkpoint(&snapshot[0], 11).unwrap();
+    assert_eq!(dst.free_gdn_slots(), 1);
+    let (matched, entry) = dst
+        .lookup_longest_prefix(&[hash])
+        .expect("restored checkpoint must be found");
+    assert_eq!(matched, 1);
+    assert_eq!(entry.token_count, 512);
+    assert_eq!(entry.state, HybridStateKind::GdnSlot(11));
+}
+
+#[test]
+fn restore_checkpoint_skips_when_no_slot_available() {
+    let mut cache = HybridPrefixCache::new_gdn(0, 1);
+    let slot = cache.alloc_checkpoint_slot().unwrap();
+    assert_eq!(slot, 0);
+    cache.insert_checkpoint(0xA1, 128, HybridStateKind::GdnSlot(slot));
+    assert_eq!(cache.free_gdn_slots(), 0);
+
+    let rec = CheckpointRecord {
+        block_hash: 0xB2,
+        token_count: 256,
+        tier: CheckpointTier::Endpoint,
+        is_fork: false,
+        hit_count: 1,
+        last_tick: 7,
+    };
+    assert!(cache.restore_checkpoint(&rec, 0).is_err());
+    assert!(cache.restore_checkpoint(&rec, 1).is_err());
+    assert_eq!(cache.free_gdn_slots(), 0);
+    assert_eq!(cache.len(), 1);
+    assert!(!cache.contains(rec.block_hash));
+    assert!(cache.lookup_longest_prefix(&[rec.block_hash]).is_none());
+}
+
+#[test]
+fn checkpoint_snapshot_keeps_tier_and_tick() {
+    let mut src = HybridPrefixCache::new_gdn(0, 4);
+    let s0 = src
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
+        .unwrap();
+    let s1 = src
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic)
+        .unwrap();
+    src.insert_checkpoint_with_tier(
+        0x20,
+        256,
+        HybridStateKind::GdnSlot(s0),
+        CheckpointTier::Endpoint,
+    );
+    src.insert_checkpoint_with_meta(
+        0x10,
+        512,
+        HybridStateKind::GdnSlot(s1),
+        CheckpointTier::Periodic,
+        false,
+        128,
+    );
+
+    let snapshot = src.snapshot_checkpoints();
+    assert_eq!(
+        snapshot.iter().map(|r| r.block_hash).collect::<Vec<_>>(),
+        vec![0x10, 0x20],
+        "snapshot must be sorted by block_hash"
+    );
+    let periodic = snapshot.iter().find(|r| r.block_hash == 0x10).unwrap();
+    let endpoint = snapshot.iter().find(|r| r.block_hash == 0x20).unwrap();
+    assert_eq!(periodic.tier, CheckpointTier::Periodic);
+    assert_eq!(endpoint.tier, CheckpointTier::Endpoint);
+    assert_eq!(periodic.last_tick, src.get(0x10).unwrap().lru_tick);
+    assert_eq!(endpoint.last_tick, src.get(0x20).unwrap().lru_tick);
+    assert_ne!(periodic.last_tick, endpoint.last_tick);
+
+    let mut dst = HybridPrefixCache::new_gdn(10, 4);
+    dst.restore_checkpoint(periodic, 10).unwrap();
+    dst.restore_checkpoint(endpoint, 11).unwrap();
+    assert_eq!(dst.snapshot_checkpoints(), snapshot);
+    let restored_periodic = dst.get(0x10).unwrap();
+    assert_eq!(restored_periodic.tier, CheckpointTier::Periodic);
+    assert_eq!(restored_periodic.lru_tick, periodic.last_tick);
 }

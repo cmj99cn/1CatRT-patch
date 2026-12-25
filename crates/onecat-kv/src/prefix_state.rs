@@ -7,6 +7,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::{Result, bail};
+
 use crate::block_pool::PagedKvPool;
 pub use crate::prefix_policy::{
     CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics, HybridCheckpointLevel,
@@ -18,6 +20,17 @@ use crate::prefix_policy::{boundary_len, prefill_cost_units};
 /// Maximum active endpoint checkpoints soft-protected per explicit `session_id` before older
 /// turns in the same session are demoted to `CheckpointTier::Superseded`.
 const SESSION_SOFT_PROTECT_TURNS: usize = 2;
+
+/// Snapshot of one resident hybrid checkpoint for prefix-cache persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointRecord {
+    pub block_hash: u64,
+    pub token_count: usize,
+    pub tier: CheckpointTier,
+    pub is_fork: bool,
+    pub hit_count: u64,
+    pub last_tick: u64,
+}
 
 /// Synchronized prefix checkpoint manager for hybrid GDN/SConv and SWA architectures.
 ///
@@ -803,6 +816,58 @@ impl HybridPrefixCache {
             },
         );
         evicted
+    }
+
+    /// Exports all resident hybrid checkpoints as records sorted by `block_hash`.
+    pub fn snapshot_checkpoints(&self) -> Vec<CheckpointRecord> {
+        let mut records: Vec<CheckpointRecord> = self
+            .entries
+            .iter()
+            .map(|(&block_hash, entry)| CheckpointRecord {
+                block_hash,
+                token_count: entry.token_count,
+                tier: entry.tier,
+                is_fork: entry.is_fork,
+                hit_count: u64::from(entry.hit_count),
+                last_tick: entry.lru_tick,
+            })
+            .collect();
+        records.sort_by_key(|record| record.block_hash);
+        records
+    }
+
+    /// Restores a checkpoint record onto a caller-allocated GDN slot that is free in this cache.
+    pub fn restore_checkpoint(&mut self, rec: &CheckpointRecord, gdn_slot: i32) -> Result<()> {
+        if !self.free_gdn_slots.contains(&gdn_slot) {
+            bail!(
+                "gdn slot {gdn_slot} is not available for checkpoint restore (block_hash={})",
+                rec.block_hash
+            );
+        }
+        let state = HybridStateKind::GdnSlot(gdn_slot);
+        let _evicted = self.insert_checkpoint_with_meta(
+            rec.block_hash,
+            rec.token_count,
+            state,
+            rec.tier,
+            rec.is_fork,
+            rec.token_count,
+        );
+        let Some(entry) = self.entries.get_mut(&rec.block_hash) else {
+            bail!(
+                "failed to register restored checkpoint block_hash={} slot={gdn_slot}",
+                rec.block_hash
+            );
+        };
+        if entry.state != HybridStateKind::GdnSlot(gdn_slot) {
+            bail!(
+                "restored checkpoint block_hash={} did not attach to slot {gdn_slot}",
+                rec.block_hash
+            );
+        }
+        entry.lru_tick = rec.last_tick;
+        entry.hit_count = u32::try_from(rec.hit_count).unwrap_or(u32::MAX);
+        Ok(())
     }
 
     /// Invalidates a checkpoint when `PagedKvPool` evicts its physical block, recycling any `GdnSlot`.
