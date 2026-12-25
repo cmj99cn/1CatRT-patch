@@ -506,6 +506,24 @@ fn chains_corruption_or_fingerprint_mismatch_ignores_whole_table() {
 }
 
 #[test]
+fn chains_truncated_file_is_hard_error() {
+    // Module-header promise: structurally unparseable content is Err, never a silent
+    // whole-table ignore. A 20-byte truncation sits below the 36-byte prefix+checksum
+    // floor and must surface as Err (regression lock for the task 10A review hand-off).
+    let dir = test_persist_dir("chains-truncated");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chains.bin");
+    write_chains(&dir, TEST_FINGERPRINT, &sample_chains()).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..20]).unwrap();
+    assert!(
+        read_chains(&dir, TEST_FINGERPRINT).is_err(),
+        "truncated chains.bin => Err (not Ok(None))"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn chains_empty_manifest_writes_empty_table() {
     let dir = test_persist_dir("chains-empty");
     fs::create_dir_all(&dir).unwrap();

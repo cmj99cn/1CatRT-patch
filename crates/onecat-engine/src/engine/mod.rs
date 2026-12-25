@@ -8,10 +8,15 @@ mod lora;
 mod pd_api;
 pub mod persist;
 mod persist_fingerprint;
+mod persist_restore;
+mod persist_restore_gpu;
 mod pp_loop;
+mod rank_overlap;
 mod rank_worker;
 mod rank_worker_init;
+mod rank_worker_persist;
 pub(crate) mod sampler;
+mod single_node_acks;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -47,6 +52,7 @@ use self::pd_api::intersect_captured_spec_ks;
 pub use self::persist::{
     PersistSaveReport, SpaceProbe, SystemSpaceProbe, read_adaptive, write_adaptive,
 };
+pub use self::persist_restore::PersistRestoreReport;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{

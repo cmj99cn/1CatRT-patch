@@ -764,3 +764,9 @@ mod persist_harness;
 #[cfg(test)]
 #[path = "persist_tests.rs"]
 mod tests;
+
+// Restore-side (RESTOREALL) orchestration tests; test-only mount, the orchestration itself
+// lives in `persist_restore.rs` (persist.rs stays save-only per the task 10B file budget rule).
+#[cfg(test)]
+#[path = "persist_restore_tests.rs"]
+mod restore_tests;

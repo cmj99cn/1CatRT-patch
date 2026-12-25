@@ -96,4 +96,19 @@ impl ContinuousScheduler {
             gdn_slots,
         }
     }
+
+    /// Overwrites the adaptive-spec `RoundCosts` from a persisted snapshot (spec §7: the one
+    /// cross-restart drift source; restoring it is what keeps token-exact replays possible
+    /// without freezing `--no-spec-dynamic`).
+    pub fn restore_adaptive(&mut self, counters: &AdaptiveCounters) {
+        self.adaptive_spec.costs.restore(counters);
+    }
+
+    /// Thin persist-side view of the resident RadixCache hash chain for a text prompt
+    /// (`peek_resident_hashes` is scheduler-private; the restore hit-assertion needs a
+    /// crate-visible door, nothing more).
+    #[cfg(test)]
+    pub(crate) fn peek_prefix_hashes_for_persist(&self, prompt_tokens: &[i32]) -> Vec<u64> {
+        self.peek_resident_hashes(prompt_tokens, &[], 0)
+    }
 }

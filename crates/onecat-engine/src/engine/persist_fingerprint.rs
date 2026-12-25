@@ -17,6 +17,7 @@ use onecat_kv::persist::fingerprint::{
 use onecat_plan::{EngineConfig, SM70ExecutionPlan};
 
 use super::persist::PersistSaveRequest;
+use super::persist_restore::PersistRestoreRequest;
 
 const BACKEND_LIB_NAME: &str = "lib1cat_sm70.so";
 
@@ -125,6 +126,43 @@ pub(crate) fn build_persist_save_request(
         .dir
         .clone()
         .ok_or_else(|| anyhow!("prefix-cache persistence is disabled"))?;
+    Ok(PersistSaveRequest {
+        dir,
+        fingerprint: run_fingerprint(config, plan)?,
+        block_size: plan.block_size as u32,
+        deadline: Instant::now() + timeout,
+    })
+}
+
+/// Builds the immutable restore request (RESTOREALL): the SAME fingerprint gate as the save
+/// side; the overall deadline scales with the committed entry count (`per_entry_limit` per
+/// entry plus one final drain round and a fixed slack), so a slow disk degrades entry-by-entry
+/// instead of aborting the whole startup restore.
+pub(crate) fn build_persist_restore_request(
+    config: &EngineConfig,
+    plan: &SM70ExecutionPlan,
+    per_entry_limit: Duration,
+    index_len: usize,
+) -> Result<PersistRestoreRequest> {
+    let dir = config
+        .persist
+        .dir
+        .clone()
+        .ok_or_else(|| anyhow!("prefix-cache persistence is disabled"))?;
+    let budget = per_entry_limit
+        .saturating_mul(index_len.saturating_add(1).try_into().unwrap_or(u32::MAX))
+        .saturating_add(Duration::from_secs(2));
+    Ok(PersistRestoreRequest {
+        dir,
+        fingerprint: run_fingerprint(config, plan)?,
+        block_size: plan.block_size as u32,
+        per_entry_limit,
+        deadline: Instant::now() + budget,
+    })
+}
+
+/// The weights+config+build identity both persist directions must agree on (spec §6).
+fn run_fingerprint(config: &EngineConfig, plan: &SM70ExecutionPlan) -> Result<u128> {
     let owned = weight_files(config)?;
     let refs: Vec<(Role, &Path)> = owned
         .iter()
@@ -143,10 +181,5 @@ pub(crate) fn build_persist_save_request(
         .context("failed to resolve the current executable (/proc/self/exe)")?;
     let build = build_fingerprint(&backend_lib, &exe)
         .context("failed to fingerprint the backend library / executable")?;
-    Ok(PersistSaveRequest {
-        dir,
-        fingerprint: combine(weights, config_fp, build),
-        block_size: plan.block_size as u32,
-        deadline: Instant::now() + timeout,
-    })
+    Ok(combine(weights, config_fp, build))
 }

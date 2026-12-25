@@ -188,12 +188,13 @@ impl RankPersistSource for FakeSource {
     fn read_l2_states(
         &mut self,
         slot_ids: &[usize],
-        _emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            slot_ids.is_empty(),
-            "fake host slab advertises no GDN state ({slot_ids:?})"
-        );
+        // Host-slab GDN views (task 10B restore fixtures): the fake slab serves the same
+        // deterministic bytes as the KV slab so a saved L2+GDN entry round-trips.
+        for &slot in slot_ids {
+            self.emit_chunk(&fake_bytes(slot as u64), emit)?;
+        }
         Ok(())
     }
 }
