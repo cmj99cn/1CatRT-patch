@@ -22,16 +22,19 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_kv::persist::format::{checksum, entry_file_name, entry_name, read_entry};
+use onecat_kv::persist::Tier;
+use onecat_kv::persist::format::{entry_file_name, entry_name, read_entry};
 use onecat_kv::persist::index::read_index;
 use onecat_kv::persist::plan::{Capacity, Container, SkipReason, plan_restore};
-use onecat_kv::persist::{ENTRY_MAGIC, Tier};
 use onecat_kv::prefix_state::HybridPrefixCache;
 use tracing::{debug, error, info, warn};
 
 use crate::scheduler::ContinuousScheduler;
 
 use super::persist::{ChainRecord, read_adaptive, read_chains};
+use super::persist_restore_validate::{
+    blocks_are_clean_reservation, classify_entry_failure, parse_entry_name,
+};
 use super::types::{WorkerCmd, WorkerResult};
 
 /// Extra coordinator wait on top of `per_entry_limit`: the rank worker self-limits every entry
@@ -272,72 +275,6 @@ fn restore_one_entry(
 // Coordinator-side RESTOREALL driver.
 // ---------------------------------------------------------------------------
 
-/// `entry_name` round-trip guard: only the exact 16-hex form names the file system is allowed
-/// to touch (path-injection guard for index-supplied names).
-fn parse_entry_name(name: &str) -> Option<u64> {
-    if name.len() != 16 {
-        return None;
-    }
-    u64::from_str_radix(name, 16).ok()
-}
-
-/// Classify a rank-0 `read_entry` failure: a header whose magic + header CRC are intact still
-/// carries the authoritative `world_size` (offset 16) and `fingerprint` (offset 41..57) fields
-/// (format.rs layout), so topology and config mismatches are reported precisely (adjudication
-/// 7); everything else is `Corrupt`.
-fn classify_entry_failure(
-    path: &Path,
-    expect_world_size: u32,
-    expect_fingerprint: u128,
-) -> SkipReason {
-    let Ok(bytes) = std::fs::read(path) else {
-        return SkipReason::Corrupt;
-    };
-    if bytes.len() < 97
-        || u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]) != ENTRY_MAGIC
-    {
-        return SkipReason::Corrupt;
-    }
-    let Ok(header_crc) = <[u8; 8]>::try_from(&bytes[89..97]) else {
-        return SkipReason::Corrupt;
-    };
-    if u64::from_le_bytes(header_crc) != checksum(&bytes[..89]) {
-        return SkipReason::Corrupt;
-    }
-    let mut world = [0u8; 4];
-    world.copy_from_slice(&bytes[16..20]);
-    if u32::from_le_bytes(world) != expect_world_size {
-        return SkipReason::Topology;
-    }
-    let mut fingerprint = [0u8; 16];
-    fingerprint.copy_from_slice(&bytes[41..57]);
-    if u128::from_le_bytes(fingerprint) != expect_fingerprint {
-        warn!(
-            expected = %format!("{expect_fingerprint:032x}"),
-            actual = %format!("{:032x}", u128::from_le_bytes(fingerprint)),
-            "persist: restore entry fingerprint disagrees with the run fingerprint"
-        );
-        return SkipReason::Config;
-    }
-    SkipReason::Corrupt
-}
-
-/// Adjudication 4: the most destructive corruption path — never hand the radix tree blocks
-/// that are not exactly this entry's own reservation (no duplicate ids, exact header count).
-fn blocks_are_clean_reservation(blocks: &[i32], expected: u64) -> bool {
-    let Ok(expected) = usize::try_from(expected) else {
-        return false;
-    };
-    if blocks.len() != expected {
-        return false;
-    }
-    let mut sorted = blocks.to_vec();
-    sorted.sort_unstable();
-    sorted.windows(2).all(|pair| pair[0] != pair[1])
-}
-
 fn release_reservations(scheduler: &mut ContinuousScheduler, entry: &PersistEntryRestore) {
     if !entry.blocks.is_empty() {
         scheduler.kv_pool.persist_release_blocks(&entry.blocks);
@@ -445,6 +382,17 @@ pub(super) fn execute_persist_restore_workers(
     };
     let plan = plan_restore(&records, request.fingerprint, world, &mut capacity);
     for (record, reason) in &plan.skipped {
+        // Spec §4/§8: an index-level fingerprint mismatch is Config and must log the exact
+        // expected/actual hex pair (this plan gate runs BEFORE any entry header is read, so
+        // the entry-level hex warns in `classify_entry_failure` never cover it).
+        if *reason == SkipReason::Config {
+            warn!(
+                entry = %record.name,
+                expected = %format!("{:032x}", request.fingerprint),
+                actual = %format!("{:032x}", record.fingerprint),
+                "persist: restore index fingerprint disagrees with the run fingerprint"
+            );
+        }
         note_skip(&mut skipped, &record.name, *reason);
     }
 

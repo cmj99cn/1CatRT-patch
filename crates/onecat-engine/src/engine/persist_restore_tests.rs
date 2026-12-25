@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use onecat_kv::PrefixKey;
@@ -21,141 +20,13 @@ use onecat_kv::persist::plan::SkipReason;
 use onecat_kv::prefix_state::{CheckpointRecord, CheckpointTier, HybridStateKind};
 use onecat_kv::unified_radix::RadixPathRecord;
 
-use super::super::persist_restore::{
-    PersistRestoreRequest, RankRestoreSink, execute_persist_restore_workers, run_rank_restore,
-};
+use super::super::persist_restore::{PersistRestoreRequest, execute_persist_restore_workers};
 use super::super::single_node_persist::execute_persist_save_workers;
-use super::super::types::{SchedulerRebuildConfig, WorkerCmd, WorkerResult};
+use super::super::types::{SchedulerRebuildConfig, WorkerCmd};
 use super::AdaptiveCounters;
 use super::persist_harness::*;
+use super::restore_fakes::*;
 use crate::scheduler::{ContinuousScheduler, PersistSnapshot};
-
-// ---------------------------------------------------------------------------
-// Fake restore workers: record every H2D / host-slab write so tests can assert
-// "L1 restored via H2D" and "L2 restored with zero GPU touch".
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Default)]
-pub(super) struct SinkLog {
-    /// GPU-touch calls in dispatch order: ("kv-block" | "gdn-slot", gpu id, bytes).
-    pub(super) h2d: Vec<(String, i64, Vec<u8>)>,
-    /// L2 host-slab KV writes: reserved slot id -> bytes (zero DMA).
-    pub(super) l2_kv: HashMap<usize, Vec<u8>>,
-    /// L2 host GDN buffer writes: reserved slot id -> bytes (zero DMA).
-    pub(super) l2_gdn: HashMap<usize, Vec<u8>>,
-}
-
-struct FakeSink {
-    log: Arc<Mutex<SinkLog>>,
-    /// Simulated slow H2D: slept once inside the very first GPU write (timeout flow).
-    delay_first_gpu_write: Option<Duration>,
-}
-
-impl FakeSink {
-    fn maybe_delay(&mut self) {
-        if let Some(delay) = self.delay_first_gpu_write.take() {
-            thread::sleep(delay);
-        }
-    }
-}
-
-impl RankRestoreSink for FakeSink {
-    fn write_l1_block(&mut self, block: i32, bytes: &[u8]) -> anyhow::Result<usize> {
-        self.maybe_delay();
-        let mut log = self.log.lock().unwrap();
-        log.h2d
-            .push(("kv-block".to_string(), i64::from(block), bytes.to_vec()));
-        Ok(bytes.len())
-    }
-
-    fn write_l1_state(&mut self, gdn_slot: i32, bytes: &[u8]) -> anyhow::Result<usize> {
-        self.maybe_delay();
-        let mut log = self.log.lock().unwrap();
-        log.h2d
-            .push(("gdn-slot".to_string(), i64::from(gdn_slot), bytes.to_vec()));
-        Ok(bytes.len())
-    }
-
-    fn write_l2_kv(&mut self, l2_slot: usize, bytes: &[u8]) -> anyhow::Result<usize> {
-        self.log
-            .lock()
-            .unwrap()
-            .l2_kv
-            .insert(l2_slot, bytes.to_vec());
-        Ok(bytes.len())
-    }
-
-    fn write_l2_gdn(&mut self, l2_slot: usize, bytes: &[u8]) -> anyhow::Result<usize> {
-        self.log
-            .lock()
-            .unwrap()
-            .l2_gdn
-            .insert(l2_slot, bytes.to_vec());
-        Ok(bytes.len())
-    }
-}
-
-type FakeRestoreWorkers = (
-    Vec<std_mpsc::Sender<WorkerCmd>>,
-    Vec<std_mpsc::Receiver<anyhow::Result<WorkerResult>>>,
-    Vec<thread::JoinHandle<()>>,
-    Vec<Arc<Mutex<SinkLog>>>,
-);
-
-/// Worker threads executing `WorkerCmd::PersistRestore` against a `FakeSink`.
-/// `delay_first_gpu_write[rank]` makes that rank's first GPU write slow (per-entry limit flow).
-fn spawn_restore_workers(delay_first_gpu_write: Vec<Duration>) -> FakeRestoreWorkers {
-    let mut txs = Vec::new();
-    let mut rxs = Vec::new();
-    let mut handles = Vec::new();
-    let mut logs = Vec::new();
-    for (rank, delay) in delay_first_gpu_write.into_iter().enumerate() {
-        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
-        let (done_tx, done_rx) = std_mpsc::channel::<anyhow::Result<WorkerResult>>();
-        txs.push(cmd_tx);
-        rxs.push(done_rx);
-        let log = Arc::new(Mutex::new(SinkLog::default()));
-        logs.push(Arc::clone(&log));
-        handles.push(thread::spawn(move || {
-            let mut sink = FakeSink {
-                log,
-                delay_first_gpu_write: (!delay.is_zero()).then_some(delay),
-            };
-            while let Ok(cmd) = cmd_rx.recv() {
-                match cmd {
-                    WorkerCmd::PersistRestore(job) => {
-                        let (done, skipped) = run_rank_restore(&job, rank as u32, &mut sink);
-                        let res = Ok(WorkerResult::PersistRestored { done, skipped });
-                        if done_tx.send(res).is_err() {
-                            break;
-                        }
-                    }
-                    WorkerCmd::Shutdown => break,
-                    other => {
-                        drop(other);
-                        let _ = done_tx.send(Err(anyhow::anyhow!(
-                            "fake restore worker got unexpected command"
-                        )));
-                        break;
-                    }
-                }
-            }
-        }));
-    }
-    (txs, rxs, handles, logs)
-}
-
-fn shutdown_restore_workers(
-    txs: &[std_mpsc::Sender<WorkerCmd>],
-    handles: Vec<thread::JoinHandle<()>>,
-) {
-    for tx in txs {
-        let _ = tx.send(WorkerCmd::Shutdown);
-    }
-    for handle in handles {
-        let _ = handle.join();
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Shared fixtures.
@@ -569,6 +440,87 @@ fn restore_respects_per_entry_limit() {
     );
     // Entry files are never deleted, whatever the outcome (adjudication 8).
     assert!(dir.join(entry_file_name(HASH_B2, 0)).is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_overall_deadline_bails_and_keeps_archive() {
+    let dir = test_persist_dir("restore-bail");
+    save_to_dir_world(&dir, &snapshot_two_l1_paths(), 1);
+    // The worker provably cannot answer before the gate opens, so the coordinator's overall
+    // deadline is the ONLY thing that can end this restore: the bail branch (Err, no rx
+    // draining) fires deterministically.
+    let (gate_tx, gate_rx) = std_mpsc::channel();
+    let (tx, rx, handle) = spawn_gated_restore_worker(gate_rx);
+    let mut sched = restore_sched();
+    let free_before = sched.kv_pool.free_blocks();
+    let mut request = restore_request_for(&dir, Duration::from_millis(200));
+    request.deadline = Instant::now() + Duration::from_millis(150);
+    let txs = vec![tx];
+    let rxs = vec![rx];
+    let err = execute_persist_restore_workers(&mut sched, &txs, &rxs, &request)
+        .expect_err("the overall deadline must bail the whole restore");
+    assert!(
+        err.to_string().contains("deadline"),
+        "unexpected bail reason: {err}"
+    );
+
+    // Adjudication 8: a bailed restore leaves the committed archive byte-identical.
+    assert!(dir.join(entry_file_name(HASH_B2, 0)).is_file());
+    assert!(dir.join(entry_file_name(HASH_A2, 0)).is_file());
+    assert!(dir.join("index.bin").is_file());
+    // The bail path releases the in-flight entry's block reservation.
+    assert_eq!(
+        sched.kv_pool.free_blocks(),
+        free_before,
+        "bail must release the reserved blocks"
+    );
+
+    let _ = gate_tx.send(());
+    let _ = txs[0].send(WorkerCmd::Shutdown);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_late_replies_are_discarded_then_absorbed() {
+    let dir = test_persist_dir("restore-late");
+    save_to_dir_world(&dir, &snapshot_two_l1_paths(), 1);
+    let (tx, rx, handle) = spawn_reordering_restore_worker();
+    let (txs, rxs) = (vec![tx], vec![rx]);
+    let mut sched = restore_sched();
+    let started = Instant::now();
+    let report = execute_persist_restore_workers(
+        &mut sched,
+        &txs,
+        &rxs,
+        &restore_request_for(&dir, Duration::from_millis(100)),
+    )
+    .expect("late replies must never fail the restore");
+    let elapsed = started.elapsed();
+
+    // Entry B (LRU-newest) times out on the COORDINATOR side (the worker held its reply);
+    // entry A still restores with the correct accounting.
+    assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+    assert_eq!(
+        report.skipped,
+        vec![(entry_name(HASH_B2), SkipReason::Timeout)]
+    );
+    assert_eq!(report.tokens, 8);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "no hang waiting for late replies: {elapsed:?}"
+    );
+
+    // The stale entry-B reply was DISCARDED by hash mismatch during entry A's wait and the
+    // duplicate late reply was ABSORBED by the final drain: the done channel must be empty
+    // on return, so no stale `PersistRestored` can reach the next coordinator consumer.
+    assert!(
+        matches!(rxs[0].try_recv(), Err(std_mpsc::TryRecvError::Empty)),
+        "a late reply leaked past the restore drain"
+    );
+    let _ = txs[0].send(WorkerCmd::Shutdown);
+    let _ = handle.join();
     let _ = fs::remove_dir_all(&dir);
 }
 

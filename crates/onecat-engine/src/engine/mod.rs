@@ -10,6 +10,7 @@ pub mod persist;
 mod persist_fingerprint;
 mod persist_restore;
 mod persist_restore_gpu;
+mod persist_restore_validate;
 mod pp_loop;
 mod rank_overlap;
 mod rank_worker;

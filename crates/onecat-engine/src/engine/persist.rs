@@ -770,3 +770,8 @@ mod tests;
 #[cfg(test)]
 #[path = "persist_restore_tests.rs"]
 mod restore_tests;
+
+// Fake RESTOREALL rank workers shared by the restore flows (test-only; split for the LOC cap).
+#[cfg(test)]
+#[path = "persist_restore_fakes.rs"]
+mod restore_fakes;
