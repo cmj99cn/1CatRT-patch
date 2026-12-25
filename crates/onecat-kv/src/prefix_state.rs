@@ -38,6 +38,7 @@ pub struct CheckpointRecord {
 /// prefix hits restore BOTH paged KV blocks and recurrent/SWA state bit-for-bit.
 pub struct HybridPrefixCache {
     free_gdn_slots: VecDeque<i32>,
+    gdn_slot_start: i32,
     gdn_slot_capacity: usize,
     periodic_reserve: usize,
     default_periodic_reserve: usize,
@@ -89,6 +90,7 @@ impl HybridPrefixCache {
         };
         Self {
             free_gdn_slots,
+            gdn_slot_start,
             gdn_slot_capacity: gdn_checkpoint_slots,
             periodic_reserve,
             default_periodic_reserve: periodic_reserve,
@@ -837,8 +839,14 @@ impl HybridPrefixCache {
     }
 
     /// Restores a checkpoint record onto a caller-allocated GDN slot that is free in this cache.
+    /// Task 10 ruling (a): a slot already claimed via `alloc_checkpoint_slot` (popped from the
+    /// free queue, still unreferenced) is also accepted, so the restore orchestration can chain
+    /// alloc -> H2D -> restore without leaking or double-assigning the slot.
     pub fn restore_checkpoint(&mut self, rec: &CheckpointRecord, gdn_slot: i32) -> Result<()> {
-        if !self.free_gdn_slots.contains(&gdn_slot) {
+        let claimed = self.in_gdn_range(gdn_slot)
+            && !self.free_gdn_slots.contains(&gdn_slot)
+            && !self.slot_referenced(gdn_slot);
+        if !self.free_gdn_slots.contains(&gdn_slot) && !claimed {
             bail!(
                 "gdn slot {gdn_slot} is not available for checkpoint restore (block_hash={})",
                 rec.block_hash
@@ -933,6 +941,27 @@ impl HybridPrefixCache {
     fn push_free_gdn_slot(&mut self, slot: i32) {
         if !self.free_gdn_slots.contains(&slot) {
             self.free_gdn_slots.push_back(slot);
+        }
+    }
+
+    fn in_gdn_range(&self, slot: i32) -> bool {
+        slot.checked_sub(self.gdn_slot_start)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .is_some_and(|offset| offset < self.gdn_slot_capacity)
+    }
+
+    fn slot_referenced(&self, slot: i32) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.state == HybridStateKind::GdnSlot(slot))
+    }
+
+    /// Returns a claimed-but-unmounted checkpoint slot (e.g. reserved for a restore that then
+    /// failed) to the free queue; idempotent like `push_free_gdn_slot`, and a no-op for junk
+    /// ids or slots still referenced by a mounted checkpoint (task 10 ruling (a)).
+    pub fn release_checkpoint_slot(&mut self, slot: i32) {
+        if self.in_gdn_range(slot) && !self.slot_referenced(slot) {
+            self.push_free_gdn_slot(slot);
         }
     }
 

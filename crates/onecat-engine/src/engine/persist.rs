@@ -3,7 +3,8 @@
 // per-rank entry-file writer driven by the existing D2H evict routines through one reusable
 // pinned staging buffer, and the `adaptive.bin` spec-pricing sidecar (spec §5 + §7).
 //
-// Ordering contract (spec §5): entry files → `adaptive.bin` (rank 0) → `index.bin` LAST.
+// Ordering contract (spec §5 + §3): entry files → `chains.bin` (rank 0) → `adaptive.bin`
+// (rank 0) → `index.bin` LAST.
 // A single failing entry skips only that entry; only budget skips and per-entry failures keep
 // the overall save `Ok`, while a stuck worker trips the deadline into an `Err`.
 
@@ -32,6 +33,10 @@ use super::types::{WorkerCmd, WorkerResult};
 #[path = "persist_adaptive.rs"]
 mod persist_adaptive;
 pub use persist_adaptive::{read_adaptive, write_adaptive};
+
+#[path = "persist_chains.rs"]
+mod persist_chains;
+pub use persist_chains::{ChainRecord, chain_records, read_chains, write_chains};
 
 /// Persisted-entry header (97) + payload CRC trailer (8) overhead per rank file.
 const ENTRY_FILE_SLACK_BYTES: u64 = 105;
@@ -121,6 +126,8 @@ pub(super) struct PersistSaveJob {
     pub(super) kv_bytes_per_block: u64,
     pub(super) state_bytes_per_slot: u64,
     pub(super) entries: Vec<PersistEntryJob>,
+    /// Rank-agnostic chain sidecar rows (spec §3 `chains.bin`), one per manifest entry.
+    pub(super) chains: Vec<ChainRecord>,
     pub(super) adaptive: AdaptiveCounters,
 }
 
@@ -215,6 +222,7 @@ fn plan_save_entries(
         kv_bytes_per_block: snapshot.kv_bytes_per_block,
         state_bytes_per_slot: snapshot.state_bytes_per_slot,
         entries: Vec::new(),
+        chains: chain_records(&snapshot.manifest.entries),
         adaptive: snapshot.adaptive.clone(),
     };
     let free_disk = probe.free_disk_bytes(&request.dir);
@@ -373,6 +381,9 @@ pub(super) fn run_rank_save(
         }
     }
     if rank == 0 {
+        // Spec §3 ordering iron law: entry files → chains.bin → adaptive.bin → index.bin last.
+        write_chains(&job.dir, job.fingerprint, &job.chains)
+            .context("rank 0 failed to write chains.bin")?;
         write_adaptive(&job.dir, &job.adaptive).context("rank 0 failed to write adaptive.bin")?;
     }
     Ok((written, skipped))

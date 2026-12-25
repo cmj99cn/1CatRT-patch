@@ -745,6 +745,103 @@ fn restore_checkpoint_skips_when_no_slot_available() {
     assert!(cache.lookup_longest_prefix(&[rec.block_hash]).is_none());
 }
 
+// Task 10 ruling (chains.bin/GAP-2): `alloc_checkpoint_slot` pops the slot from the free
+// queue, so the restore orchestration (alloc -> H2D -> restore) must be able to hand that
+// claimed slot straight to `restore_checkpoint`, and a failed restore must be able to
+// return an unreferenced slot with `release_checkpoint_slot`.
+#[test]
+fn restore_checkpoint_accepts_claimed_slot_after_alloc() {
+    let mut cache = HybridPrefixCache::new_gdn(10, 2);
+    let slot = cache.alloc_checkpoint_slot().unwrap();
+    assert_eq!(cache.free_gdn_slots(), 1, "alloc claims the slot");
+
+    let rec = CheckpointRecord {
+        block_hash: 0xD07,
+        token_count: 512,
+        tier: CheckpointTier::Endpoint,
+        is_fork: false,
+        hit_count: 3,
+        last_tick: 9,
+    };
+    // Pre-ruling this path always bailed ("not available for checkpoint restore").
+    cache.restore_checkpoint(&rec, slot).unwrap();
+    assert_eq!(cache.free_gdn_slots(), 1, "claimed slot stays claimed");
+    let entry = cache
+        .get(rec.block_hash)
+        .expect("restored checkpoint mounts");
+    assert_eq!(entry.state, HybridStateKind::GdnSlot(slot));
+
+    // A slot already referenced by an entry must never be freed or double-restored.
+    assert!(
+        cache.restore_checkpoint(&rec, slot).is_err(),
+        "slot now referenced"
+    );
+    cache.release_checkpoint_slot(slot);
+    assert_eq!(
+        cache.free_gdn_slots(),
+        1,
+        "releasing a referenced slot is a no-op"
+    );
+}
+
+#[test]
+fn release_checkpoint_slot_returns_slot_for_realloc() {
+    let mut cache = HybridPrefixCache::new_gdn(10, 2);
+    let slot = cache.alloc_checkpoint_slot().unwrap();
+    cache.release_checkpoint_slot(slot);
+    cache.release_checkpoint_slot(slot);
+    assert_eq!(cache.free_gdn_slots(), 2, "release is idempotent");
+    let mut reallocs = [
+        cache.alloc_checkpoint_slot().unwrap(),
+        cache.alloc_checkpoint_slot().unwrap(),
+    ];
+    reallocs.sort_unstable();
+    assert_eq!(reallocs, [10, 11], "released slot is allocatable again");
+
+    // Out-of-range junk never pollutes the free queue.
+    cache.release_checkpoint_slot(999);
+    cache.release_checkpoint_slot(-1);
+    assert_eq!(cache.free_gdn_slots(), 0);
+}
+
+#[test]
+fn failed_restore_releases_claimed_slot_for_realloc() {
+    // `max_entries == 0` makes `insert_checkpoint_with_meta` reject every checkpoint and hand
+    // the slot back to the free queue, so `restore_checkpoint` fails after the slot was already
+    // claimed — exactly the alloc -> H2D -> restore failure the release path exists for.
+    let mut cache = HybridPrefixCache::new(10, 2, 0, 0);
+    let slot = cache.alloc_checkpoint_slot().unwrap();
+    let rec = CheckpointRecord {
+        block_hash: 0xF11,
+        token_count: 512,
+        tier: CheckpointTier::Endpoint,
+        is_fork: false,
+        hit_count: 0,
+        last_tick: 4,
+    };
+    assert!(
+        cache.restore_checkpoint(&rec, slot).is_err(),
+        "registration failure surfaces as Err"
+    );
+    assert_eq!(
+        cache.free_gdn_slots(),
+        2,
+        "failed insert recycles the claimed slot"
+    );
+    cache.release_checkpoint_slot(slot);
+    assert_eq!(
+        cache.free_gdn_slots(),
+        2,
+        "release on an already-free slot is a no-op"
+    );
+    let mut reallocs = [
+        cache.alloc_checkpoint_slot().unwrap(),
+        cache.alloc_checkpoint_slot().unwrap(),
+    ];
+    reallocs.sort_unstable();
+    assert_eq!(reallocs, [10, 11], "failed restore leaks no slot");
+}
+
 #[test]
 fn checkpoint_snapshot_keeps_tier_and_tick() {
     let mut src = HybridPrefixCache::new_gdn(0, 4);

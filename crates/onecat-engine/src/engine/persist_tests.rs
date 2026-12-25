@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use onecat_kv::persist::Tier;
 use onecat_kv::persist::build_save_manifest;
-use onecat_kv::persist::format::{entry_file_name, entry_name, read_entry};
+use onecat_kv::persist::format::{checksum, entry_file_name, entry_name, read_entry};
 use onecat_kv::persist::index::read_index;
 use onecat_kv::persist::plan::SkipReason;
+use onecat_kv::prefix_state::{CheckpointRecord, CheckpointTier};
 use onecat_kv::unified_radix::RadixPathRecord;
 
 use super::super::single_node::coordinator_loop;
@@ -23,8 +24,8 @@ use super::super::single_node_persist::execute_persist_save_workers;
 use super::super::types::{EngineStats, SharedState, WorkerCmd, WorkerResult};
 use super::persist_harness::*;
 use super::{
-    AdaptiveCounters, MIN_FREE_DISK_BYTES, MIN_FREE_RAM_BYTES, PersistSnapshot, plan_save_entries,
-    read_adaptive, run_rank_save,
+    AdaptiveCounters, ChainRecord, MIN_FREE_DISK_BYTES, MIN_FREE_RAM_BYTES, PersistSnapshot,
+    plan_save_entries, read_adaptive, read_chains, run_rank_save, write_chains,
 };
 
 #[test]
@@ -406,5 +407,295 @@ fn save_streams_payload_chunks_to_tmp() {
     for (i, chunk) in payload.chunks(KV_BYTES_PER_BLOCK).enumerate() {
         assert_eq!(chunk, fake_bytes(i as u64), "chunk {i} content and order");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// chains.bin sidecar (task 10, spec §3): codec behavior matrix + save hook.
+// ---------------------------------------------------------------------------
+
+fn sample_chains() -> Vec<ChainRecord> {
+    vec![
+        ChainRecord {
+            terminal_hash: HASH_A2,
+            keys: vec![HASH_A1, HASH_A2],
+            checkpoints: vec![
+                CheckpointRecord {
+                    block_hash: HASH_A1,
+                    token_count: 4,
+                    tier: CheckpointTier::Endpoint,
+                    is_fork: true,
+                    hit_count: 3,
+                    last_tick: 7,
+                },
+                CheckpointRecord {
+                    block_hash: HASH_A2,
+                    token_count: 8,
+                    tier: CheckpointTier::Superseded,
+                    is_fork: false,
+                    hit_count: 0,
+                    last_tick: 9,
+                },
+            ],
+        },
+        ChainRecord {
+            terminal_hash: HASH_C,
+            keys: vec![HASH_C],
+            checkpoints: Vec::new(),
+        },
+    ]
+}
+
+#[test]
+fn chains_roundtrip_two_records_field_by_field() {
+    let dir = test_persist_dir("chains-roundtrip");
+    fs::create_dir_all(&dir).unwrap();
+    let records = sample_chains();
+    write_chains(&dir, TEST_FINGERPRINT, &records).expect("write chains.bin");
+    let read = read_chains(&dir, TEST_FINGERPRINT)
+        .expect("readable")
+        .expect("present");
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[&HASH_A2], records[0], "2-checkpoint record exact");
+    assert_eq!(read[&HASH_C], records[1], "checkpoint-less record exact");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chains_missing_file_reads_none() {
+    let dir = test_persist_dir("chains-missing");
+    assert_eq!(read_chains(&dir, TEST_FINGERPRINT).unwrap(), None);
+}
+
+#[test]
+fn chains_corruption_or_fingerprint_mismatch_ignores_whole_table() {
+    // Behavior matrix: bad magic / bad version / bad checksum / fingerprint mismatch all
+    // ignore the ENTIRE table as Ok(None) (restore side then skips L1 entries as Missing).
+    let corrupt = |label: &'static str, mutate: &dyn Fn(&mut Vec<u8>)| {
+        let dir = test_persist_dir(label);
+        fs::create_dir_all(&dir).unwrap();
+        write_chains(&dir, TEST_FINGERPRINT, &sample_chains()).unwrap();
+        let path = dir.join("chains.bin");
+        let mut bytes = fs::read(&path).unwrap();
+        mutate(&mut bytes);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read_chains(&dir, TEST_FINGERPRINT).unwrap(),
+            None,
+            "{label}: whole table must be ignored, not Err"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    };
+    corrupt("chains-bad-magic", &|b| b[0] ^= 0xFF);
+    corrupt("chains-bad-version", &|b| b[8] ^= 0xFF);
+    corrupt("chains-bad-checksum", &|b| {
+        let n = b.len();
+        b[n - 1] ^= 0xFF;
+    });
+    corrupt("chains-body-flip", &|b| b[40] ^= 0x01);
+
+    let dir = test_persist_dir("chains-fp-mismatch");
+    fs::create_dir_all(&dir).unwrap();
+    write_chains(&dir, TEST_FINGERPRINT, &sample_chains()).unwrap();
+    assert_eq!(
+        read_chains(&dir, TEST_FINGERPRINT ^ 0x1).unwrap(),
+        None,
+        "fingerprint mismatch ignores the whole table"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chains_empty_manifest_writes_empty_table() {
+    let dir = test_persist_dir("chains-empty");
+    fs::create_dir_all(&dir).unwrap();
+    write_chains(&dir, TEST_FINGERPRINT, &[]).expect("empty table must write a file");
+    let read = read_chains(&dir, TEST_FINGERPRINT)
+        .unwrap()
+        .expect("empty table is Some(empty map), distinct from missing");
+    assert!(read.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chains_unknown_tier_byte_is_hard_error() {
+    // A file that PASSES the checksum but carries an unknown tier byte is not "stale junk"
+    // to ignore — it is unparseable data and must surface as Err (never silently default).
+    let dir = test_persist_dir("chains-bad-tier");
+    fs::create_dir_all(&dir).unwrap();
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(b"ONECCHN1");
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&TEST_FINGERPRINT.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // entry_count
+    bytes.extend_from_slice(&HASH_A1.to_le_bytes()); // terminal_hash
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // key_count
+    bytes.extend_from_slice(&HASH_A1.to_le_bytes()); // keys[0]
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // checkpoint_count
+    bytes.extend_from_slice(&HASH_A1.to_le_bytes()); // block_hash
+    bytes.extend_from_slice(&4u64.to_le_bytes()); // token_count
+    bytes.push(7); // unknown tier byte
+    bytes.push(0); // is_fork
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // hit_count
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // last_tick
+    let crc = checksum(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    fs::write(dir.join("chains.bin"), &bytes).unwrap();
+    assert!(
+        read_chains(&dir, TEST_FINGERPRINT).is_err(),
+        "unknown tier => Err"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chains_byte_layout_pinned() {
+    // Byte-level pin against layout drift (spec §3 verbatim): magic+version prefix AND the
+    // full little-endian encoding of one minimal record.
+    let dir = test_persist_dir("chains-layout");
+    fs::create_dir_all(&dir).unwrap();
+    let records = vec![ChainRecord {
+        terminal_hash: HASH_A1,
+        keys: vec![HASH_A1],
+        checkpoints: vec![CheckpointRecord {
+            block_hash: HASH_A1,
+            token_count: 4,
+            tier: CheckpointTier::Periodic,
+            is_fork: true,
+            hit_count: 2,
+            last_tick: 11,
+        }],
+    }];
+    write_chains(&dir, TEST_FINGERPRINT, &records).unwrap();
+    let bytes = fs::read(dir.join("chains.bin")).unwrap();
+    assert_eq!(&bytes[..8], b"ONECCHN1", "magic");
+    assert_eq!(&bytes[8..12], &1u32.to_le_bytes(), "version");
+
+    let mut expected: Vec<u8> = Vec::new();
+    expected.extend_from_slice(b"ONECCHN1");
+    expected.extend_from_slice(&1u32.to_le_bytes());
+    expected.extend_from_slice(&TEST_FINGERPRINT.to_le_bytes());
+    expected.extend_from_slice(&1u32.to_le_bytes()); // entry_count
+    expected.extend_from_slice(&HASH_A1.to_le_bytes()); // terminal_hash
+    expected.extend_from_slice(&1u32.to_le_bytes()); // key_count
+    expected.extend_from_slice(&HASH_A1.to_le_bytes()); // keys[0]
+    expected.extend_from_slice(&1u32.to_le_bytes()); // checkpoint_count
+    expected.extend_from_slice(&HASH_A1.to_le_bytes()); // block_hash
+    expected.extend_from_slice(&4u64.to_le_bytes()); // token_count
+    expected.push(1); // tier: Periodic
+    expected.push(1); // is_fork: true
+    expected.extend_from_slice(&2u64.to_le_bytes()); // hit_count
+    expected.extend_from_slice(&11u64.to_le_bytes()); // last_tick
+    let crc = checksum(&expected);
+    expected.extend_from_slice(&crc.to_le_bytes());
+    assert_eq!(bytes, expected, "full byte layout must match spec §3");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saveall_writes_chains_matching_manifest_entries() {
+    let dir = test_persist_dir("chains-save");
+    let snapshot = snapshot_with_checkpoints();
+    let request = request_for(&dir, Duration::from_secs(10));
+    let (txs, rxs, handles, _records) = spawn_save_workers(vec![HashSet::new(), HashSet::new()]);
+    let report = execute_persist_save_workers(
+        &txs,
+        &rxs,
+        &snapshot,
+        &request,
+        &FixedProbe {
+            disk: Some(MIN_FREE_DISK_BYTES * 16),
+            ram: Some(MIN_FREE_RAM_BYTES * 16),
+        },
+    )
+    .expect("saveall with a mounted checkpoint must succeed");
+    assert_eq!(report.entries, 1);
+
+    let chains = read_chains(&dir, TEST_FINGERPRINT)
+        .expect("readable")
+        .expect("chains.bin committed with the snapshot");
+    assert_eq!(chains.len(), snapshot.manifest.entries.len());
+    for entry in &snapshot.manifest.entries {
+        let record = chains
+            .get(&entry.terminal_hash)
+            .expect("one chain record per manifest entry");
+        assert_eq!(record.keys, entry.keys, "root-to-leaf chain");
+        assert_eq!(record.checkpoints, entry.checkpoints, "checkpoint catalog");
+    }
+    let l1 = &chains[&HASH_A2];
+    assert_eq!(
+        l1.checkpoints[0].block_hash, HASH_A1,
+        "mounted checkpoint kept"
+    );
+    assert_eq!(l1.checkpoints[0].tier, CheckpointTier::Endpoint);
+    shutdown_save_workers(&txs, handles);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saveall_empty_manifest_commits_empty_chains() {
+    let dir = test_persist_dir("chains-save-empty");
+    let snapshot = PersistSnapshot {
+        manifest: build_save_manifest(&[], &[], &[], 4, KV_BYTES_PER_BLOCK as u64, 0),
+        checkpoints: Vec::new(),
+        adaptive: AdaptiveCounters::default(),
+        kv_bytes_per_block: KV_BYTES_PER_BLOCK as u64,
+        state_bytes_per_slot: 0,
+        gdn_slots: HashMap::new(),
+    };
+    let request = request_for(&dir, Duration::from_secs(10));
+    let (txs, rxs, handles, _records) = spawn_save_workers(vec![HashSet::new()]);
+    execute_persist_save_workers(
+        &txs,
+        &rxs,
+        &snapshot,
+        &request,
+        &FixedProbe {
+            disk: None,
+            ram: None,
+        },
+    )
+    .expect("empty saveall commits");
+    let chains = read_chains(&dir, TEST_FINGERPRINT)
+        .unwrap()
+        .expect("empty manifest still writes chains.bin");
+    assert!(chains.is_empty());
+    shutdown_save_workers(&txs, handles);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saveall_fully_gated_keeps_previous_chains_untouched() {
+    // Chains are part of the committed set: a fully budget-gated save must leave the OLD
+    // chains.bin byte-identical, exactly like index.bin and the entry files.
+    let dir = test_persist_dir("chains-save-gated");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("chains.bin"), b"old-chains-sentinel").unwrap();
+    fs::write(dir.join("index.bin"), b"old-index-sentinel").unwrap();
+    let snapshot = snapshot_with_second_path();
+    let request = request_for(&dir, Duration::from_secs(10));
+    let (txs, rxs, handles, _records) = spawn_save_workers(vec![HashSet::new(), HashSet::new()]);
+    let report = execute_persist_save_workers(
+        &txs,
+        &rxs,
+        &snapshot,
+        &request,
+        &FixedProbe {
+            disk: Some(u64::MAX),
+            ram: Some(MIN_FREE_RAM_BYTES - 1),
+        },
+    )
+    .expect("ram floor skips still return Ok");
+    assert_eq!(report.entries, 0);
+    assert_eq!(
+        fs::read(dir.join("chains.bin")).unwrap(),
+        b"old-chains-sentinel",
+        "gated save must not touch chains.bin"
+    );
+    assert_eq!(
+        fs::read(dir.join("index.bin")).unwrap(),
+        b"old-index-sentinel"
+    );
+    shutdown_save_workers(&txs, handles);
     let _ = fs::remove_dir_all(&dir);
 }

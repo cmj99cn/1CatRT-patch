@@ -16,6 +16,7 @@ use onecat_kv::hicache::L2EntryRecord;
 use onecat_kv::persist::fingerprint::config_fingerprint;
 use onecat_kv::persist::plan::SkipReason;
 use onecat_kv::persist::{FingerprintConfig, build_save_manifest};
+use onecat_kv::prefix_state::{CheckpointRecord, CheckpointTier};
 use onecat_kv::unified_radix::RadixPathRecord;
 use onecat_ops::DeviceInfo;
 use onecat_plan::{EngineConfig, ModelConfig, PdRole, PrefixCachePersist, SM70ExecutionPlan};
@@ -38,6 +39,7 @@ use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOu
 use crate::scheduler::PersistSnapshot;
 
 pub(super) const KV_BYTES_PER_BLOCK: usize = 64;
+pub(super) const GDN_BYTES_PER_SLOT: usize = KV_BYTES_PER_BLOCK;
 pub(super) const HASH_A1: u64 = 0xAAAA_AAAA_AAAA_AAA1;
 pub(super) const HASH_A2: u64 = 0xAAAA_AAAA_AAAA_AAA2;
 pub(super) const HASH_B1: u64 = 0xBBBB_BBBB_BBBB_BBB1;
@@ -161,12 +163,14 @@ impl RankPersistSource for FakeSource {
     fn read_l1_states(
         &mut self,
         slots: &[i32],
-        _emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            slots.is_empty(),
-            "fake runner advertises no GDN state ({slots:?})"
-        );
+        // GDN state bytes are only ever requested when the snapshot advertises
+        // `state_bytes_per_slot > 0`; the byte-count guard in `write_rank_entry` stays the
+        // tripwire for mismatched snapshots (zero-state snapshots cannot reach this loop).
+        for &slot in slots {
+            self.emit_chunk(&fake_bytes(u64::from(slot as u32)), emit)?;
+        }
         Ok(())
     }
 
@@ -281,6 +285,40 @@ pub(super) fn handcrafted_snapshot() -> PersistSnapshot {
         kv_bytes_per_block: KV_BYTES_PER_BLOCK as u64,
         state_bytes_per_slot: 0,
         gdn_slots: HashMap::new(),
+    }
+}
+
+/// L1 path with one mounted checkpoint + GDN GPU slot: exercises the per-entry checkpoint
+/// catalog that `chains.bin` must carry (task 10 sidecar).
+pub(super) fn snapshot_with_checkpoints() -> PersistSnapshot {
+    let paths = vec![RadixPathRecord {
+        keys: vec![HASH_A1, HASH_A2],
+        blocks: vec![0, 1],
+        last_tick: 10,
+    }];
+    let checkpoints = vec![CheckpointRecord {
+        block_hash: HASH_A1,
+        token_count: 4,
+        tier: CheckpointTier::Endpoint,
+        is_fork: false,
+        hit_count: 2,
+        last_tick: 8,
+    }];
+    let manifest = build_save_manifest(
+        &paths,
+        &checkpoints,
+        &[],
+        4,
+        KV_BYTES_PER_BLOCK as u64,
+        GDN_BYTES_PER_SLOT as u64,
+    );
+    PersistSnapshot {
+        manifest,
+        checkpoints,
+        adaptive: AdaptiveCounters::default(),
+        kv_bytes_per_block: KV_BYTES_PER_BLOCK as u64,
+        state_bytes_per_slot: GDN_BYTES_PER_SLOT as u64,
+        gdn_slots: HashMap::from([(HASH_A1, 3i32)]),
     }
 }
 
