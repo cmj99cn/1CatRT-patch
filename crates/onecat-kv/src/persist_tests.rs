@@ -422,26 +422,27 @@ fn weights_fingerprint_detects_same_size_content_swap() {
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = (index % 251) as u8;
     }
-    let first = dir.path().join("weights-a.bin");
-    let second = dir.path().join("weights-b.bin");
-    fs::write(&first, &bytes).unwrap();
+    // Rewrite the same path so path identity cannot carry the difference.
+    let path = dir.path().join("weights.bin");
+    fs::write(&path, &bytes).unwrap();
+    let before_fp = weights_fingerprint(&[(Role::MainWeights, &path)]).unwrap();
+    let before_len = fs::metadata(&path).unwrap().len();
 
     // Middle sample point, outside both the first and last 1 MiB windows.
     let middle_swap_offset = 1024 * 1024 + (2 * 1024 * 1024) / 8 + 128;
     assert!(middle_swap_offset > 1024 * 1024);
     assert!(middle_swap_offset < size - 1024 * 1024);
     bytes[middle_swap_offset] ^= 0xff;
-    fs::write(&second, &bytes).unwrap();
+    fs::write(&path, &bytes).unwrap();
 
-    let first_fp = weights_fingerprint(&[(Role::MainWeights, &first)]).unwrap();
-    let second_fp = weights_fingerprint(&[(Role::MainWeights, &second)]).unwrap();
+    let after_fp = weights_fingerprint(&[(Role::MainWeights, &path)]).unwrap();
     assert_eq!(
-        fs::metadata(&first).unwrap().len(),
-        fs::metadata(&second).unwrap().len(),
-        "the swapped files must have identical size"
+        before_len,
+        fs::metadata(&path).unwrap().len(),
+        "the swapped file must have identical size"
     );
     assert_ne!(
-        first_fp, second_fp,
+        before_fp, after_fp,
         "same-size content swap at a middle sample point must change the fingerprint"
     );
 }
@@ -495,14 +496,19 @@ fn config_fingerprint_covers_kv_codec_and_topology() {
 fn build_fingerprint_differs_for_different_backend_bytes() {
     let dir = TestDir::new("fingerprint-build");
     let exe = dir.path().join("onecat-test-exe");
-    let lib_a = dir.path().join("liba.so");
-    let lib_b = dir.path().join("libb.so");
+    // Rewrite the same .so path (same size) so only content bytes can differ.
+    let lib = dir.path().join("lib.so");
     fs::write(&exe, b"fake executable bytes").unwrap();
-    fs::write(&lib_a, b"backend bytes version A").unwrap();
-    fs::write(&lib_b, b"backend bytes version B").unwrap();
+    fs::write(&lib, b"backend bytes version A").unwrap();
+    let fp_a = build_fingerprint(&lib, &exe).unwrap();
 
-    let fp_a = build_fingerprint(&lib_a, &exe).unwrap();
-    let fp_b = build_fingerprint(&lib_b, &exe).unwrap();
+    fs::write(&lib, b"backend bytes version B").unwrap();
+    assert_eq!(
+        fs::metadata(&lib).unwrap().len(),
+        b"backend bytes version A".len() as u64,
+        "the swapped backend library must have identical size"
+    );
+    let fp_b = build_fingerprint(&lib, &exe).unwrap();
     assert_ne!(
         fp_a, fp_b,
         "different backend library bytes must produce different build fingerprints"
