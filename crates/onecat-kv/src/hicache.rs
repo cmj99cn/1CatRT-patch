@@ -95,6 +95,7 @@ struct L2BlockEntry {
     gdn_snapshot_slot: Option<usize>,
     gdn_payload: Option<Vec<u8>>,
     restored_gdn: bool,
+    restored_extra_bytes: usize,
     generation: u64,
     last_tick: u64,
     hit_count: u64,
@@ -104,12 +105,17 @@ struct L2BlockEntry {
 impl L2BlockEntry {
     #[inline]
     fn total_bytes(&self) -> usize {
-        self.kv_bytes + self.gdn_payload.as_ref().map_or(0, Vec::len)
+        self.kv_bytes + self.gdn_payload.as_ref().map_or(0, Vec::len) + self.restored_extra_bytes
+    }
+
+    #[inline]
+    fn has_live_gdn_slot(&self) -> bool {
+        self.gdn_snapshot_slot.is_some() || self.gdn_payload.is_some()
     }
 
     #[inline]
     fn has_gdn(&self) -> bool {
-        self.gdn_snapshot_slot.is_some() || self.gdn_payload.is_some() || self.restored_gdn
+        self.has_live_gdn_slot() || self.restored_gdn
     }
 }
 
@@ -124,6 +130,8 @@ pub struct L2HostHiCache {
     entries: HashMap<u64, L2BlockEntry>,
     /// Optional CPU-side KV payload store populated when host byte copies are materialized.
     kv_payloads: HashMap<usize, Vec<u8>>,
+    /// Extra bytes declared per reserved restore slot until `register_restored` accounts for them.
+    restore_extra_bytes: HashMap<usize, usize>,
     /// Lazy-generation FIFO queue for exact O(1) amortized LRU eviction.
     lru_queue: VecDeque<(u64, u64)>,
     next_gen: u64,
@@ -149,6 +157,7 @@ impl L2HostHiCache {
             free_slots: VecDeque::new(),
             entries: HashMap::new(),
             kv_payloads: HashMap::new(),
+            restore_extra_bytes: HashMap::new(),
             lru_queue: VecDeque::new(),
             next_gen: 0,
             tick: 0,
@@ -238,6 +247,15 @@ impl L2HostHiCache {
         self.entries
             .get(&block_hash)
             .is_some_and(L2BlockEntry::has_gdn)
+    }
+
+    /// Returns whether `block_hash` carries a live GDN snapshot slot or materialized payload in
+    /// L2 (excluding metadata-only restored GDN entries whose host buffer is filled by the engine).
+    #[inline]
+    pub fn has_live_gdn_slot(&self, block_hash: u64) -> bool {
+        self.entries
+            .get(&block_hash)
+            .is_some_and(L2BlockEntry::has_live_gdn_slot)
     }
 
     #[inline]
@@ -350,6 +368,7 @@ impl L2HostHiCache {
                 gdn_snapshot_slot,
                 gdn_payload,
                 restored_gdn: false,
+                restored_extra_bytes: 0,
                 generation: gen_id,
                 last_tick: tick,
                 hit_count: 0,
@@ -386,7 +405,9 @@ impl L2HostHiCache {
     }
 
     /// Reserves a slot for a restored L2 entry without writing the reserved slot into the LRU
-    /// queue or emitting any DMA plan. Returns `None` when capacity/budget is exhausted.
+    /// queue or emitting any DMA plan. `extra_bytes` is recorded with the reservation and charged
+    /// to `l2_bytes_used` when `register_restored` succeeds. Returns `None` when capacity/budget
+    /// is exhausted.
     pub fn reserve_slot_for_restore(&mut self, extra_bytes: usize) -> Option<usize> {
         let needed_bytes = self.bytes_per_block.saturating_add(extra_bytes);
         if self.max_slots == 0 || needed_bytes > self.max_bytes {
@@ -395,12 +416,19 @@ impl L2HostHiCache {
         if !self.ensure_byte_budget(needed_bytes, None) {
             return None;
         }
-        self.alloc_slot()
+        let slot_id = self.alloc_slot()?;
+        self.restore_extra_bytes.insert(slot_id, extra_bytes);
+        Some(slot_id)
     }
 
     /// Registers a restored host-slab slot as the L2 entry for `block_hash` using metadata-only
     /// bookkeeping: no LRU queue churn beyond ordering by `last_tick`, and no DMA ops.
     /// Duplicate `block_hash` registration is idempotent and keeps the existing entry.
+    ///
+    /// Handoff contract: `has_gdn=true` only registers metadata; the caller (engine restore
+    /// orchestration) must fill the host GDN buffer keyed by `l2_slot_id`, otherwise the first
+    /// prefetch hit on this entry will bail (`has_gdn=true` 仅注册元数据；调用方（引擎恢复编排）
+    /// 必须按 `l2_slot_id` 填充 host GDN buffer，否则该条目首次命中时 prefetch 会 bail).
     pub fn register_restored(
         &mut self,
         block_hash: u64,
@@ -408,6 +436,7 @@ impl L2HostHiCache {
         has_gdn: bool,
         last_tick: u64,
     ) {
+        let extra_bytes = self.restore_extra_bytes.remove(&slot_id).unwrap_or(0);
         if let Some(existing) = self.entries.get(&block_hash) {
             let existing_slot = existing.slot_id;
             if slot_id != existing_slot {
@@ -421,7 +450,8 @@ impl L2HostHiCache {
         if self.entries.values().any(|entry| entry.slot_id == slot_id) {
             return;
         }
-        if !self.ensure_byte_budget(self.bytes_per_block, None) {
+        let total_bytes = self.bytes_per_block.saturating_add(extra_bytes);
+        if total_bytes > self.max_bytes || !self.ensure_byte_budget(total_bytes, None) {
             self.release_unregistered_slot(slot_id);
             return;
         }
@@ -440,13 +470,14 @@ impl L2HostHiCache {
                 gdn_snapshot_slot: None,
                 gdn_payload: None,
                 restored_gdn: has_gdn,
+                restored_extra_bytes: extra_bytes,
                 generation: gen_id,
                 last_tick,
                 hit_count: 0,
                 in_flight_pins: 0,
             },
         );
-        self.l2_bytes_used = self.l2_bytes_used.saturating_add(self.bytes_per_block);
+        self.l2_bytes_used = self.l2_bytes_used.saturating_add(total_bytes);
         self.rebuild_lru_by_last_tick();
     }
 

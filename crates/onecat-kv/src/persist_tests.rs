@@ -4,7 +4,9 @@
 use super::*;
 
 use crate::block_pool::PagedKvPool;
-use crate::hicache::{HiCachePrefetchOp, L2EntryRecord, L2HostHiCache};
+use crate::hicache::{
+    HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCachePrefetchOp, L2EntryRecord, L2HostHiCache,
+};
 use crate::prefix_state::{CheckpointRecord, CheckpointTier, HybridPrefixCache, HybridStateKind};
 use crate::unified_radix::{PrefixKey, UnifiedRadixCache};
 
@@ -968,6 +970,41 @@ fn register_restored_respects_byte_budget() {
     full.register_restored(0x3, recycled, false, 10);
     assert_eq!(full.l2_blocks_stored(), 2);
     assert_eq!(full.l2_bytes_used(), 2 * bpb);
+
+    // extra_bytes declared at reservation time is charged to l2_bytes_used after registration.
+    let mut tracked = L2HostHiCache::new(3 * bpb, bpb);
+    let tracked_slot = tracked.reserve_slot_for_restore(bpb).unwrap();
+    tracked.register_restored(0x77, tracked_slot, true, 10);
+    assert_eq!(
+        tracked.l2_bytes_used(),
+        2 * bpb,
+        "registration must charge bytes_per_block + extra_bytes"
+    );
+    let pin = tracked.plan_prefetch(0x77, 0, None).unwrap();
+    assert_eq!(
+        tracked.reserve_slot_for_restore(bpb),
+        None,
+        "charged extra_bytes must constrain later reservations"
+    );
+    assert!(tracked.contains(0x77));
+    assert_eq!(tracked.l2_bytes_used(), 2 * bpb);
+    tracked.unpin_prefetch_ops(&[pin]);
+
+    // Eviction uses the charged total (bpb + extra), so pressure from the extra bytes evicts
+    // the restored entry even though two KV blocks alone would have fit.
+    let mut evicting = L2HostHiCache::new(3 * bpb, bpb);
+    let restored_slot = evicting.reserve_slot_for_restore(bpb).unwrap();
+    evicting.register_restored(0x77, restored_slot, true, 10);
+    evicting.record_evict(0xAA, 0, None, None).unwrap();
+    assert_eq!(evicting.l2_bytes_used(), 3 * bpb);
+    assert_eq!(
+        evicting.reserve_slot_for_restore(0),
+        Some(restored_slot),
+        "oldest restored entry is evicted to satisfy budget"
+    );
+    assert!(!evicting.contains(0x77));
+    assert!(evicting.contains(0xAA));
+    assert_eq!(evicting.l2_bytes_used(), bpb);
 }
 
 #[test]
@@ -1006,4 +1043,40 @@ fn register_restored_does_not_emit_dma_ops() {
     assert_eq!(op.l2_slot_id, slot);
     assert!(pool.take_prefetch_ops().is_empty());
     assert!(pool.take_evict_ops().is_empty());
+}
+
+#[test]
+fn restored_gdn_entry_emits_d2h_op_when_gdn_slot_arrives() {
+    let bpb = 1024usize;
+    let mut pool = PagedKvPool::new(4, 4, true);
+    pool.enable_hicache(8 * bpb, bpb);
+    let hash = 0x1234u64;
+
+    let slot = {
+        let l2 = pool.hicache_mut().unwrap();
+        let slot = l2.reserve_slot_for_restore(0).unwrap();
+        l2.register_restored(hash, slot, true, 5);
+        assert!(l2.has_gdn_snapshot(hash));
+        assert!(
+            !l2.has_live_gdn_slot(hash),
+            "metadata-only restored GDN entry has no live host slot yet"
+        );
+        slot
+    };
+    assert!(pool.take_evict_ops().is_empty());
+
+    assert!(pool.attach_evicted_gdn_snapshot(hash, 7, None));
+    let ops = pool.take_evict_ops();
+    assert_eq!(
+        ops.len(),
+        1,
+        "attaching a new GPU GDN slot to a restored entry must emit a GDN-only D2H op"
+    );
+    assert_eq!(ops[0].block_hash, hash);
+    assert_eq!(ops[0].l1_block_id, HICACHE_SKIP_KV_EVICT_L1_BLOCK);
+    assert_eq!(ops[0].l2_slot_id, slot);
+    assert_eq!(ops[0].gdn_snapshot_slot, Some(7));
+    assert_eq!(pool.hicache().unwrap().gdn_snapshot_slot(hash), Some(7));
+    assert!(pool.hicache().unwrap().has_live_gdn_slot(hash));
+    assert!(pool.take_prefetch_ops().is_empty());
 }

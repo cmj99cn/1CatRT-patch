@@ -91,7 +91,7 @@ impl PagedKvPool {
         let Some(ref mut l2) = self.hicache else {
             return false;
         };
-        let had_gdn = l2.has_gdn_snapshot(block_hash);
+        let had_gdn = l2.has_live_gdn_slot(block_hash);
         let is_gpu_slot = gdn_payload.is_none();
         if !l2.attach_gdn_snapshot(block_hash, gdn_snapshot_slot, gdn_payload) {
             return false;
