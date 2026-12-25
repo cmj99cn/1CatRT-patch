@@ -1046,6 +1046,57 @@ fn register_restored_does_not_emit_dma_ops() {
 }
 
 #[test]
+fn record_evict_after_restore_replaces_reserved_extra_bytes() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(2 * bpb, bpb);
+    let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+    l2.register_restored(0x99, slot, true, 1);
+    assert_eq!(l2.l2_bytes_used(), 2 * bpb);
+
+    let payload = vec![0xCD; bpb];
+    let op = l2
+        .record_evict(0x99, 3, Some(11), Some(payload.clone()))
+        .expect("existing restored entry update must emit the GDN evict op");
+    assert_eq!(op.block_hash, 0x99);
+    assert_eq!(op.l2_slot_id, slot);
+    assert_eq!(op.gdn_snapshot_slot, Some(11));
+    assert_eq!(
+        l2.l2_bytes_used(),
+        2 * bpb,
+        "reserved extra bytes must be replaced, not stacked on the payload"
+    );
+    assert!(l2.l2_bytes_used() <= l2.max_bytes());
+    assert_eq!(l2.gdn_payload(0x99), Some(payload.as_slice()));
+    assert_eq!(l2.gdn_snapshot_slot(0x99), Some(11));
+    assert_eq!(l2.remove(0x99), Some(slot));
+    assert_eq!(l2.l2_bytes_used(), 0);
+}
+
+#[test]
+fn attach_gdn_payload_after_restore_does_not_double_count() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(2 * bpb, bpb);
+    let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+    l2.register_restored(0x88, slot, true, 1);
+    assert_eq!(l2.l2_bytes_used(), 2 * bpb);
+
+    let payload = vec![0xAB; bpb];
+    assert!(
+        l2.attach_gdn_snapshot(0x88, 9, Some(payload.clone())),
+        "mounting a payload replaces the reserved extra bytes without eviction"
+    );
+    assert_eq!(l2.gdn_payload(0x88), Some(payload.as_slice()));
+    assert_eq!(l2.gdn_snapshot_slot(0x88), Some(9));
+    assert_eq!(
+        l2.l2_bytes_used(),
+        2 * bpb,
+        "total_bytes must count the GDN payload once"
+    );
+    assert_eq!(l2.remove(0x88), Some(slot));
+    assert_eq!(l2.l2_bytes_used(), 0);
+}
+
+#[test]
 fn restored_gdn_entry_emits_d2h_op_when_gdn_slot_arrives() {
     let bpb = 1024usize;
     let mut pool = PagedKvPool::new(4, 4, true);

@@ -304,10 +304,15 @@ impl L2HostHiCache {
             return None;
         }
 
-        if let Some((old_bytes, had_gdn_slot)) = self
-            .entries
-            .get(&block_hash)
-            .map(|e| (e.total_bytes(), e.gdn_snapshot_slot.is_some()))
+        if let Some((old_bytes, old_payload_bytes, old_restored_extra, had_gdn_slot)) =
+            self.entries.get(&block_hash).map(|e| {
+                (
+                    e.total_bytes(),
+                    e.gdn_payload.as_ref().map_or(0, Vec::len),
+                    e.restored_extra_bytes,
+                    e.gdn_snapshot_slot.is_some(),
+                )
+            })
         {
             // Content-addressed KV blocks are immutable: if this hash is already resident in L2
             // without a new GDN snapshot or payload to attach, just refresh LRU and skip
@@ -317,7 +322,23 @@ impl L2HostHiCache {
                 self.touch(block_hash);
                 return None;
             }
-            let extra = needed_bytes.saturating_sub(old_bytes);
+            let mounts_payload = gdn_payload.is_some();
+            let payload_bytes = if mounts_payload {
+                gdn_bytes
+            } else {
+                old_payload_bytes
+            };
+            // Materializing a payload supersedes the bytes reserved at restore time for that
+            // same GDN snapshot, so it must not be counted twice.
+            let projected_bytes = self
+                .bytes_per_block
+                .saturating_add(payload_bytes)
+                .saturating_add(if mounts_payload {
+                    0
+                } else {
+                    old_restored_extra
+                });
+            let extra = projected_bytes.saturating_sub(old_bytes);
             if !self.ensure_byte_budget(extra, Some(block_hash)) {
                 return None;
             }
@@ -332,6 +353,7 @@ impl L2HostHiCache {
                 }
                 if gdn_payload.is_some() {
                     entry.gdn_payload = gdn_payload;
+                    entry.restored_extra_bytes = 0;
                 }
                 entry.slot_id
             };
@@ -488,15 +510,20 @@ impl L2HostHiCache {
         gdn_snapshot_slot: usize,
         gdn_payload: Option<Vec<u8>>,
     ) -> bool {
-        let Some(old_gdn_bytes) = self
+        let Some((old_bytes, kv_bytes)) = self
             .entries
             .get(&block_hash)
-            .map(|e| e.gdn_payload.as_ref().map_or(0, Vec::len))
+            .map(|e| (e.total_bytes(), e.kv_bytes))
         else {
             return false;
         };
-        let new_gdn_bytes = gdn_payload.as_ref().map_or(0, Vec::len);
-        let extra = new_gdn_bytes.saturating_sub(old_gdn_bytes);
+        // Mounting a payload supersedes the bytes reserved at restore time for that same GDN
+        // snapshot, so replace that reservation instead of counting both.
+        let projected_bytes = match gdn_payload.as_ref() {
+            Some(payload) => kv_bytes.saturating_add(payload.len()),
+            None => old_bytes,
+        };
+        let extra = projected_bytes.saturating_sub(old_bytes);
         if !self.ensure_byte_budget(extra, Some(block_hash)) {
             return false;
         }
@@ -506,8 +533,13 @@ impl L2HostHiCache {
         entry.gdn_snapshot_slot = Some(gdn_snapshot_slot);
         if gdn_payload.is_some() {
             entry.gdn_payload = gdn_payload;
-            self.l2_bytes_used = self.l2_bytes_used.saturating_sub(old_gdn_bytes) + new_gdn_bytes;
+            entry.restored_extra_bytes = 0;
         }
+        let new_bytes = entry.total_bytes();
+        self.l2_bytes_used = self
+            .l2_bytes_used
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         true
     }
 
