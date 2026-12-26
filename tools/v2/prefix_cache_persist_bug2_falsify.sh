@@ -1,33 +1,41 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # prefix_cache_persist_bug2_falsify.sh — P4-BUG2 root-cause FALSIFICATION experiment
-# (task-p4bug2-rootcause.md §3, experiments B + A). Pure runtime, NO persist: one server,
-# three arms, each arm = cold (fresh unique marker) -> warm (same body, live mid-entry hit)
-# -> byte diff of content AND reasoning. temperature=0, max_tokens=64, enable_thinking=false.
+# (task-p4bug2-rootcause.md §3, discriminating pair B2 + A). Pure runtime, NO persist: one
+# server, two arms, each arm = cold (fresh unique marker) -> warm (same body, live mid-entry
+# hit) -> byte diff of content AND reasoning. temperature=0, max_tokens=64,
+# enable_thinking=false.
 #
 # Mechanism under test (#2129 split-save fusion): the cold tail rows are computed INSIDE the
 # big pass (rows.1 <= split_saves=16 -> no pass chop) while the warm tail replays as its own
 # small pass -> batch-shape-dependent GEMM/attention rounding -> greedy divergence.
 #
-# Three predictions (report §3):
-#   B1  L=17969  tail 17 > split_saves=16  -> forced pass chop -> cold==warm PASS
-#   B2  L=17968  tail 16 <= 16             -> split-save fusion -> DIVERGE
-#   A   L=16398  replay=16384=2x8192       -> tail is its own pass -> PASS
-# All three hit => split-save fusion CONFIRMED. Exit codes:
-#   0 = all three predictions hit | 1 = partial mismatch (per-arm lines printed)
+# Predictions (report §3, owner ruling: B1 arm dropped — the endpoint checkpoint formula
+# replay = floor((prompt_len-1)/16)*16 (prefix_boundaries.rs:115) caps the tail at <= 16, so
+# B1's designed tail-17 forced chop is structurally unreachable):
+#   B2  L=17968  tail 16 <= split_saves=16 -> split-save fusion      -> DIVERGE
+#   A   L=16398  replay=16384=2x8192       -> tail is its own pass   -> PASS
+# Exit codes:
+#   0 = B2 diverges AND A passes  -> split-save fusion CONFIRMED
+#   1 = B2 passes (mechanism falsified: look at checkpoint capture/load or kernel
+#       nondeterminism) OR A diverges (chunk-tiling interaction beyond the pass boundary)
 #   2 = execution failure (server, calibration, missing cold/warm hit)
 #
-# STRUCTURAL CAVEAT found at implementation time (prefix_boundaries.rs:115): the endpoint
-# checkpoint is replay = floor((prompt_len-1)/16)*16, so the tail band is ALWAYS <= 16.
-# L=17969 therefore lands on boundary 17968 (tail 1), NOT 17952 (tail 17) — B1's designed
-# chop is unreachable via the endpoint checkpoint. The script measures the ACTUAL boundary
-# and tail from usage and flags B1 with TAIL-MISMATCH instead of silently mapping it onto
-# the report's matrix (a tail-1 fused arm diverging is NOT the matrix's falsification row).
-#
-# Calibration: no /tokenize endpoint exists, so arms are tuned via usage.prompt_tokens
-# feedback: each attempt sends the body with a FRESH marker (cache-cold from block 0); the
-# attempt whose prompt_tokens == L becomes the measured cold arm. Polluted probe chains are
-# harmless (owner ruling). Coarse knob = padding-line count, fine knob = trailing 啊 tokens.
+# Calibration (deterministic; the v1 free-form marker oscillated +/-2 tokens per attempt and
+# never converged — gpu_falsify_chain.log): the marker is three space-separated alphabet
+# letters (each an independent BPE token, constant count; random hex varied its merge pattern
+# and desynced the solver); pad lines use fixed-width numbering (注%04d填充。) so each pad
+# line contributes a constant token count.
+# Attempts 1+2 differ by exactly PROBE_LINES=50 pad lines; the deficit is then solved
+# (pads += delta/tpl, remainder as trailing 啊 tokens) and attempts 3..6 re-solve, converging
+# by attempt 3-4. The server is fresh per run, so an in-run-unique marker keeps every
+# attempt cold from block 0 (beyond the ~32-token chat-template prefix). Polluted probe
+# chains are harmless (owner ruling). No /tokenize endpoint exists, hence this
+# usage.prompt_tokens feedback design.
+# Each attempt uses a FRESH marker (cold from block 0 beyond the ~32-token chat-template
+# prefix); the attempt whose prompt_tokens == L becomes the measured cold arm. Polluted
+# probe chains are harmless (owner ruling). No /tokenize endpoint exists, hence this
+# usage.prompt_tokens feedback design.
 #
 # Run exactly, on the V100 host, cards idle:
 #   bash tools/v2/prefix_cache_persist_bug2_falsify.sh
@@ -148,71 +156,95 @@ graceful_stop() { # bounded TERM wait
 source "$(dirname "${BASH_SOURCE[0]}")/prefix_cache_persist_bench_lib.sh"
 
 # build_falsify_ctx <out> <base_ctx> <pad_lines> <marker> — unique-marker first line keeps
-# every attempt cache-cold from block 0; the padding tail tunes the corpus tier size.
+# every attempt cache-cold (beyond the fixed chat-template prefix); the fixed-width pad
+# numbering keeps every pad line at a constant token count for deterministic calibration.
 build_falsify_ctx() { # $1=out $2=base $3=pad_lines $4=marker
   {
     printf '// bug2-falsify unique marker: %s\n\n' "$4"
     cat "$2"
     local i
     for ((i = 0; i < $3; i++)); do
-      printf '注%d填充。\n' "$i"
+      printf '注%04d填充。\n' "$i"
     done
   } >"$1"
+}
+
+marker_code() { # $1 = counter (0..215) -> "x y z" three space-separated alphabet letters.
+  # Single letters flanked by spaces are separate BPE tokens in any tokenizer, so the marker
+  # contributes a CONSTANT token count across attempts (random hex varied by +/-1-2 tokens
+  # and desynced the solver — gpu_falsify_chain.log). Server is fresh per run, so in-run
+  # uniqueness suffices.
+  local n=$1 alpha=abcdef
+  printf '%s %s %s' "${alpha:n / 36:1}" "${alpha:n / 6 % 6:1}" "${alpha:n % 6:1}"
 }
 
 repeat_a() { # $1 = count (>=0) — fine-grained ~1-token filler (CJK char per token)
   python3 -c "import sys; sys.stdout.write('啊' * int(sys.argv[1]))" "$1"
 }
 
-# arm <name> <target_L> <expected_tail> <prediction pass|diverge> <base_ctx> <init_pads>
-# Cold-calibrates to exactly target_L prompt tokens, replays warm, byte-diffs, records.
+PROBE_LINES=50 # pad-line delta between calibration probes 1 and 2
+marker_seq=0   # monotonic across arms/attempts; fresh server => in-run uniqueness suffices
+
+# arm <name> <target_L> <prediction pass|diverge> <base_ctx> <init_pads>
+# Deterministic two-probe calibration (see header), then warm replay + byte diff.
 arm() {
-  local name=$1 target=$2 exp_tail=$3 pred=$4 base=$5 pads=$6
+  local name=$1 target=$2 pred=$3 base=$4 pads=$5
   local q="哪个文件定义了 FNV-1a 64 校验和函数？函数叫什么？一句话回答。"
-  local attempt marker delta fine_n=0 cold_prompt=0
-  echo "=== arm $name: target L=$target expected_tail=$exp_tail predicted=$pred ===" | tee -a "$summary"
-  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    marker=$(date +%s%N)-$RANDOM-$attempt
+  local attempt marker delta fine_n=0 cold_prompt=0 tpl=0 probe_prompt=0
+  local add rem
+  echo "=== arm $name: target L=$target predicted=$pred ===" | tee -a "$summary"
+  for attempt in 1 2 3 4 5 6; do
+    marker_seq=$((marker_seq + 1))
+    marker=$(marker_code "$marker_seq")
     build_falsify_ctx "$run_dir/prompts/$name.ctx.txt" "$base" "$pads" "$marker"
     make_body_nothink "$run_dir/bodies/$name.json" "$run_dir/prompts/$name.ctx.txt" \
       "$q$(repeat_a "$fine_n")" 64
     stream_request "$run_dir/bodies/$name.json" "$run_dir/raw/$name.c$attempt.sse" \
       "$run_dir/outputs/$name.cold.txt" "$run_dir/outputs/$name.cold.reasoning.txt"
-    # The chat template injects a fixed ~32-token prefix before our unique marker;
-    # that prefix legitimately hits the radix cache on later attempts. Anything above
-    # it would mean the corpus itself was hit (calibration no longer cold).
+    # The chat template injects a fixed ~32-token prefix before our unique marker; that
+    # prefix legitimately hits the radix cache. Anything above it means the corpus itself
+    # was hit and calibration is no longer cold.
     if ((R_CACHED > 32)); then
       die "arm $name attempt $attempt cached=$R_CACHED > 32 template prefix — corpus was hit, marker failed to keep it cold"
     fi
     cold_prompt=$R_PROMPT
     delta=$((target - R_PROMPT))
-    echo "$name calib attempt=$attempt prompt=$R_PROMPT delta=$delta pads=$pads fine=$fine_n" |
+    echo "$name calib attempt=$attempt prompt=$R_PROMPT delta=$delta pads=$pads fine=$fine_n tpl=${tpl:-measuring}" |
       tee -a "$summary"
     if ((delta == 0)); then break; fi
-    # coarse knob = padding lines (~8 tokens each, min step 1); the fine knob absorbs
-    # the <=8-token residual. Both signs move monotonically toward the target.
-    if ((delta > 8)); then
-      pads=$((pads + (delta - 4) / 8))
-      if ((pads < 0)); then pads=0; fi
-      fine_n=0
-    elif ((delta < -8)); then
-      pads=$((pads - (-delta - 4) / 8))
-      if ((pads < 0)); then pads=0; fi
-      fine_n=0
-    elif ((delta > 0)); then
-      fine_n=$((fine_n + delta))
-    elif ((fine_n >= -delta)); then
-      fine_n=$((fine_n + delta))
-    else
-      pads=$((pads - 1))
-      if ((pads < 0)); then die "arm $name corpus tier too big for target $target"; fi
-      fine_n=0
-    fi
+    case $attempt in
+      1) # probe baseline; attempt 2 adds exactly PROBE_LINES pad lines so the marker's
+         # +/-1-token content noise washes out of the tokens-per-line measurement
+        probe_prompt=$R_PROMPT
+        pads=$((pads + PROBE_LINES))
+        ;;
+      *) # solve (attempt>=2): tpl known from the two probes; truncate-toward-zero coarse
+         # step, the fine knob (1 啊 = 1 token) keeps the remainder >= 0
+        if ((attempt == 2)); then
+          tpl=$(((R_PROMPT - probe_prompt + PROBE_LINES / 2) / PROBE_LINES))
+          if ((tpl <= 0)); then
+            die "arm $name pad line yields $tpl tokens — calibration impossible"
+          fi
+        fi
+        add=$((delta / tpl))
+        pads=$((pads + add))
+        rem=$((delta - add * tpl))
+        if ((rem > 0)); then
+          fine_n=$((fine_n + rem))
+        elif ((fine_n >= -rem)); then
+          fine_n=$((fine_n + rem))
+        else
+          pads=$((pads - 1))
+          fine_n=$((fine_n + rem + tpl))
+        fi
+        if ((pads < 0)); then die "arm $name corpus tier too big for target $target"; fi
+        ;;
+    esac
   done
   if ((cold_prompt != target)); then
-    die "arm $name calibration failed after 12 attempts (last prompt=$cold_prompt target=$target)"
+    die "arm $name calibration failed after 6 attempts (last prompt=$cold_prompt target=$target)"
   fi
-  echo "$name COLD prompt=$cold_prompt cached=0" | tee -a "$summary"
+  echo "$name COLD prompt=$cold_prompt cached=$R_CACHED(<=32 template)" | tee -a "$summary"
   stream_request "$run_dir/bodies/$name.json" "$run_dir/raw/$name.w.sse" \
     "$run_dir/outputs/$name.warm.txt" "$run_dir/outputs/$name.warm.reasoning.txt"
   local boundary=$R_CACHED tail=$((R_PROMPT - R_CACHED))
@@ -227,9 +259,7 @@ arm() {
       head -n 6 "$run_dir/diff.$name$part.txt" >&2 || true
     fi
   done
-  local tailflag=""
-  if ((tail != exp_tail)); then tailflag=" TAIL-MISMATCH(designed=$exp_tail observed=$tail)"; fi
-  echo "$name WARM prompt=$R_PROMPT cached=$boundary tail=$tail identical=$identical$tailflag" |
+  echo "$name WARM prompt=$R_PROMPT cached=$boundary tail=$tail identical=$identical" |
     tee -a "$summary"
   printf -v "ARM_${name}_tail" '%s' "$tail"
   printf -v "ARM_${name}_ident" '%s' "$identical"
@@ -241,39 +271,35 @@ start_server "$run_dir/serve.log"
 # Corpus base once (bench build_ctx tier 1 — small; the padding tail builds both tiers).
 build_ctx "$run_dir/prompts/base.ctx.txt" 1 ""
 
-# init pads: (target - base~5.6k - marker/q ~45) / ~8 tokens-per-line
-arm B1 17969 17 pass "$run_dir/prompts/base.ctx.txt" 1540
-arm B2 17968 16 diverge "$run_dir/prompts/base.ctx.txt" 1540
-arm A 16398 14 pass "$run_dir/prompts/base.ctx.txt" 1340
+# init pads: (target - base~5.6k - marker/q ~55) / ~7 tokens-per-line (probes correct it)
+arm B2 17968 diverge "$run_dir/prompts/base.ctx.txt" 1750
+arm A 16398 pass "$run_dir/prompts/base.ctx.txt" 1530
 
 graceful_stop
 
-# --- verdict ---------------------------------------------------------------
-echo "=== 判读矩阵 (report §3): B1(17969)过 / B2(17968)分叉 / A(16398)过 -> 全中=实锤 split-save 融合 ===" |
+# --- verdict (owner ruling: B2 + A discriminating pair; B1 dropped as structurally
+# unreachable, see header) ---------------------------------------------------
+echo "=== 判读 (report §3): B2(17968 尾带16)分叉 + A(16398 尾带14、pass 末)过 -> 实锤 split-save 融合 ===" |
   tee -a "$summary"
-miss=0
-for row in "B1 pass" "B2 diverge" "A pass"; do
+for row in "B2 diverge" "A pass"; do
   read -r n pred <<<"$row"
   ident_var="ARM_${n}_ident"
   tail_var="ARM_${n}_tail"
   observed=diverge
   if [[ "${!ident_var}" == "1" ]]; then observed=pass; fi
-  hit=0
-  if [[ "$observed" == "$pred" ]]; then hit=1; else miss=$((miss + 1)); fi
-  echo "arm $n: predicted=$pred observed=$observed tail=${!tail_var} hit=$hit" | tee -a "$summary"
+  echo "arm $n: predicted=$pred observed=$observed tail=${!tail_var}" | tee -a "$summary"
 done
 if [[ "${ARM_B2_ident}" == "0" && "${ARM_A_ident}" == "1" ]]; then
-  echo "VERDICT(pair): B2 分叉 + A 过 — 实锤 split-save 融合（独立尾带 pass vs 融合尾带）。B1 属结构性不可达（端点公式尾带≤16），仅记录不入门" |
-    tee -a "$summary"
+  echo "VERDICT: B2 分叉 + A 过 — 实锤 split-save 融合（独立尾带 pass vs 融合尾带）" | tee -a "$summary"
   echo "Artifacts: $run_dir"
   exit 0
 fi
 if [[ "${ARM_B2_ident}" == "1" ]]; then
-  echo "VERDICT(pair): B2 融合尾带竟逐位一致 — 机制假设被证伪，转查 checkpoint 捕获/装载或内核非确定性" | tee -a "$summary"
+  echo "VERDICT: B2 融合尾带竟逐位一致 — 机制假设被证伪，转查 checkpoint 捕获/装载或内核非确定性" |
+    tee -a "$summary"
 else
-  echo "VERDICT(pair): A 竟分叉 — pass 边界对齐仍不等，另有 chunk-tiling 交互或捕获路径问题（判读矩阵行 2/3）" | tee -a "$summary"
+  echo "VERDICT: A 竟分叉 — pass 边界对齐仍不等，另有 chunk-tiling 交互或捕获路径问题（判读矩阵行 2/3）" |
+    tee -a "$summary"
 fi
-echo "VERDICT: $miss/3 预测不符 — 逐臂见上；B1 若带 TAIL-MISMATCH 属端点公式尾带≤16 的结构性失配，非证伪行" |
-  tee -a "$summary"
 echo "Artifacts: $run_dir"
 exit 1
