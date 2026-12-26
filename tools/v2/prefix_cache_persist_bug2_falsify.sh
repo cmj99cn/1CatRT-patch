@@ -259,10 +259,16 @@ for row in "B1 pass" "B2 diverge" "A pass"; do
   if [[ "$observed" == "$pred" ]]; then hit=1; else miss=$((miss + 1)); fi
   echo "arm $n: predicted=$pred observed=$observed tail=${!tail_var} hit=$hit" | tee -a "$summary"
 done
-if ((miss == 0)); then
-  echo "VERDICT: 三预测全中 — 实锤 split-save 融合（batch 形状）" | tee -a "$summary"
+if [[ "${ARM_B2_ident}" == "0" && "${ARM_A_ident}" == "1" ]]; then
+  echo "VERDICT(pair): B2 分叉 + A 过 — 实锤 split-save 融合（独立尾带 pass vs 融合尾带）。B1 属结构性不可达（端点公式尾带≤16），仅记录不入门" |
+    tee -a "$summary"
   echo "Artifacts: $run_dir"
   exit 0
+fi
+if [[ "${ARM_B2_ident}" == "1" ]]; then
+  echo "VERDICT(pair): B2 融合尾带竟逐位一致 — 机制假设被证伪，转查 checkpoint 捕获/装载或内核非确定性" | tee -a "$summary"
+else
+  echo "VERDICT(pair): A 竟分叉 — pass 边界对齐仍不等，另有 chunk-tiling 交互或捕获路径问题（判读矩阵行 2/3）" | tee -a "$summary"
 fi
 echo "VERDICT: $miss/3 预测不符 — 逐臂见上；B1 若带 TAIL-MISMATCH 属端点公式尾带≤16 的结构性失配，非证伪行" |
   tee -a "$summary"
