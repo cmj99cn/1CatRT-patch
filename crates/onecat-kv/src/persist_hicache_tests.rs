@@ -468,6 +468,153 @@ fn restored_hot_entry_outlives_cold_entry_under_real_eviction() {
 }
 
 #[test]
+fn restored_gdn_entries_count_toward_the_cap_and_balance_on_removal() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(8 * bpb, bpb);
+    l2.set_max_gdn_snapshots(4);
+
+    // Port P3 (ledger ①): a restored GDN entry claims one host GDN buffer, so it must
+    // count toward `gdn_snapshot_count` exactly like a live snapshot, keeping the
+    // `remove`/`evict_one_lru` decrements balanced against the engine's
+    // `alloc_or_reuse_gdn_buf` cap.
+    let mut slots = Vec::new();
+    for (i, hash) in [0xA1u64, 0xA2, 0xA3, 0xA4].into_iter().enumerate() {
+        let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+        l2.register_restored(hash, slot, true, 10 + i as u64, 0, 0);
+        slots.push(slot);
+    }
+    assert_eq!(
+        l2.gdn_snapshot_count(),
+        4,
+        "restored GDN entries must count toward the host snapshot cap"
+    );
+
+    // Duplicate registration never double-counts the restored GDN claim.
+    let dup_slot = l2.reserve_slot_for_restore(bpb).unwrap();
+    l2.register_restored(0xA1, dup_slot, true, 99, 0, 0);
+    assert_eq!(
+        l2.gdn_snapshot_count(),
+        4,
+        "duplicate registration is idempotent"
+    );
+
+    // Ledger balance: removing every GDN entry lands the count exactly on zero.
+    for hash in [0xA1u64, 0xA2, 0xA3, 0xA4] {
+        l2.remove(hash);
+    }
+    assert_eq!(
+        l2.gdn_snapshot_count(),
+        0,
+        "registrations (+) and removals (-) must balance to zero"
+    );
+}
+
+#[test]
+fn over_cap_restored_gdn_registrations_strip_oldest_with_drop_op_and_free_extra_bytes() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(8 * bpb, bpb);
+    l2.set_max_gdn_snapshots(2);
+
+    let mut slots = Vec::new();
+    for (i, hash) in [0xB1u64, 0xB2, 0xB3].into_iter().enumerate() {
+        let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+        l2.register_restored(hash, slot, true, 10 + i as u64, 0, 0);
+        slots.push(slot);
+    }
+
+    // The third restored GDN claim trips the cap: the oldest (0xB1) is stripped to
+    // KV-only, mirroring what the engine LRU does to its host buffer.
+    assert_eq!(l2.gdn_snapshot_count(), 2, "cap must hold at 2");
+    assert!(
+        !l2.has_gdn_snapshot(0xB1),
+        "oldest restored GDN must be stripped"
+    );
+    assert!(l2.has_gdn_snapshot(0xB2));
+    assert!(l2.has_gdn_snapshot(0xB3));
+
+    let drops = l2.take_pending_gdn_drops();
+    assert_eq!(drops.len(), 1, "exactly one explicit drop directive");
+    assert_eq!(drops[0].block_hash, 0xB1);
+    assert_eq!(drops[0].l2_slot_id, slots[0]);
+    assert_eq!(
+        drops[0].l1_block_id,
+        crate::hicache::HICACHE_DROP_GDN_ONLY_L1_BLOCK,
+    );
+
+    // Stripping a restored entry must also release its reserved GDN extra bytes.
+    assert_eq!(
+        l2.l2_bytes_used(),
+        5 * bpb,
+        "stripped entry keeps only its KV bytes (bpb + 2 * 2bpb)"
+    );
+
+    // Ledger balance after a strip: the stripped entry no longer decrements on removal.
+    l2.remove(0xB1);
+    assert_eq!(
+        l2.gdn_snapshot_count(),
+        2,
+        "stripped entry must not double-decrement"
+    );
+    l2.remove(0xB2);
+    l2.remove(0xB3);
+    assert_eq!(l2.gdn_snapshot_count(), 0);
+    assert_eq!(l2.l2_bytes_used(), 0);
+}
+
+#[test]
+fn restored_gdn_lockstep_keeps_every_counted_entry_backed_by_a_host_buffer() {
+    // The engine-side failure mode (port P3 ledger ①): the metadata cap and the engine's
+    // `alloc_or_reuse_gdn_buf` LRU are the SAME cap on the SAME FIFO order, so whenever
+    // the engine reclaims the oldest host buffer, the metadata must strip exactly that
+    // entry in the same step — otherwise a later prefetch hit (dst_gdn_snapshot_slot
+    // `Some`) would hit the "missing host GDN snapshot" bail.
+    let bpb = 1024usize;
+    let cap = 2usize;
+    let mut l2 = L2HostHiCache::new(8 * bpb, bpb);
+    l2.set_max_gdn_snapshots(cap);
+
+    let mut engine_bufs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut engine_order: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut engine_fill = |slot: usize| -> Option<usize> {
+        engine_bufs.insert(slot);
+        engine_order.push_back(slot);
+        if engine_order.len() > cap {
+            let reclaimed = engine_order.pop_front()?;
+            engine_bufs.remove(&reclaimed);
+            return Some(reclaimed);
+        }
+        None
+    };
+
+    for (i, hash) in [0xC1u64, 0xC2, 0xC3].into_iter().enumerate() {
+        let slot = l2.reserve_slot_for_restore(bpb).unwrap();
+        l2.register_restored(hash, slot, true, 10 + i as u64, 0, 0);
+        let reclaimed_last = engine_fill(slot);
+        // The metadata drop directive must name exactly the buffer the engine reclaimed.
+        let drops = l2.take_pending_gdn_drops();
+        assert_eq!(
+            drops.iter().map(|op| op.l2_slot_id).collect::<Vec<_>>(),
+            reclaimed_last.into_iter().collect::<Vec<_>>(),
+            "metadata drop and engine LRU reclaim must stay in lockstep (step {i})"
+        );
+    }
+
+    // Prefetch-reachability invariant: every entry the metadata still advertises as
+    // GDN-carrying must have a live engine-side host buffer.
+    for record in l2.snapshot_l2() {
+        if record.has_gdn {
+            assert!(
+                engine_bufs.contains(&record.slot_id),
+                "hash {:#x} claims GDN but its host buffer {:#?} was reclaimed",
+                record.block_hash,
+                record.slot_id
+            );
+        }
+    }
+    assert_eq!(l2.gdn_snapshot_count(), 2);
+}
+
+#[test]
 fn restored_freq_ranks_hot_above_cold_in_digest() {
     let bpb = 512usize;
     let mut pool = PagedKvPool::new(4, 4, true);

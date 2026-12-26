@@ -187,3 +187,47 @@ pub(super) fn snapshot_l2_only(adaptive: AdaptiveCounters, with_gdn: bool) -> Pe
 pub(super) fn h2d_count(logs: &[Arc<Mutex<SinkLog>>]) -> usize {
     logs.iter().map(|log| log.lock().unwrap().h2d.len()).sum()
 }
+
+/// `count` GDN-carrying L2 entries with distinct, strictly descending `last_tick`s
+/// (hottest = `0xC000_0000_0000_0001`, tick 100) so the restore plan order is fully
+/// deterministic for the host GDN buffer cap-gate test (port P3).
+pub(super) fn snapshot_l2_gdn_many(count: usize) -> PersistSnapshot {
+    let mut l2 = Vec::new();
+    let mut checkpoints = Vec::new();
+    for i in 0..count {
+        let block_hash = 0xC000_0000_0000_0001u64 + i as u64;
+        let last_tick = (100 - i) as u64;
+        l2.push(L2EntryRecord {
+            block_hash,
+            slot_id: i,
+            last_tick,
+            hit_count: 0,
+            has_gdn: true,
+            dcp_shard: 0,
+        });
+        // A checkpoint mounted on the L2 hash is what makes the save emit the GDN segment.
+        checkpoints.push(CheckpointRecord {
+            block_hash,
+            token_count: 4,
+            tier: CheckpointTier::Endpoint,
+            is_fork: false,
+            hit_count: 0,
+            last_tick,
+        });
+    }
+    PersistSnapshot {
+        manifest: build_save_manifest(
+            &[],
+            &checkpoints,
+            &l2,
+            4,
+            KV_BYTES_PER_BLOCK as u64,
+            GDN_BYTES_PER_SLOT as u64,
+        ),
+        checkpoints,
+        adaptive: AdaptiveCounters::default(),
+        kv_bytes_per_block: KV_BYTES_PER_BLOCK as u64,
+        state_bytes_per_slot: GDN_BYTES_PER_SLOT as u64,
+        gdn_slots: HashMap::new(),
+    }
+}

@@ -21,7 +21,10 @@
 **读盘（只在启动，一次，接流量之前）**：读索引 → 逐条校验 → **按条目自带的 tier 回到原层**：
 L1 条目 H2D 到新分配物理块/slot 并 adopt 进 radix 树 + 注册 checkpoint；L2 条目写回 host slab slot +
 `gdn_bufs` 并在 `L2HostHiCache` 注册（无 DMA）。装不下的（显存块/slot 不足或 L2 字节预算不足）按最近
-使用优先跳过并记一行日志。
+使用优先跳过并记一行日志。带 GDN 的 L2 条目按恢复规划序（last_tick 热先）受 host GDN buffer 帽
+（与引擎 `max_gdn_host_bufs` 同值）数量门：超帽条目降级为 **KV-only 恢复**（只回填 KV 字节，
+不占 GDN buffer；warn 日志 + 报告 `gdn_downgraded` 计数如实标注），保证元数据与引擎
+`alloc_or_reuse_gdn_buf` 池永不脱钩。
 
 > 为什么要存 L2：目标是"恢复退出前的状态"。开了 `--hicache-gb` 时，L2 里确实存着退出前可用的前缀；
 > 只存 L1 会让这部分状态在重启后变成冷 prefill。L2 部分**不产生任何磁盘 IO 之外的新机制** ——

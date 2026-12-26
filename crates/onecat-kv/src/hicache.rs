@@ -222,6 +222,13 @@ impl L2HostHiCache {
         self.gdn_snapshot_count
     }
 
+    /// The configured host GDN snapshot cap (`0` = unbounded), mirroring
+    /// `RankHiCacheHost::max_gdn_host_bufs` (read by the restore planning gate).
+    #[inline]
+    pub fn max_gdn_snapshots(&self) -> usize {
+        self.max_gdn_snapshots
+    }
+
     #[inline]
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
@@ -737,11 +744,20 @@ impl L2HostHiCache {
                 self.gdn_snapshot_order.push_back(h);
                 continue;
             }
-            let payload_bytes = entry.gdn_payload.as_ref().map_or(0, Vec::len);
+            // Strip the FULL GDN claim: a restored entry's reservation (`restored_gdn` +
+            // `restored_extra_bytes`, port P3) must clear too, or `has_gdn()` would stay
+            // true after the count decrement and a later `remove` would decrement again.
+            let stripped_bytes = entry
+                .gdn_payload
+                .as_ref()
+                .map_or(0, Vec::len)
+                .saturating_add(entry.restored_extra_bytes);
             let slot_id = entry.slot_id;
             entry.gdn_snapshot_slot = None;
             entry.gdn_payload = None;
-            self.l2_bytes_used = self.l2_bytes_used.saturating_sub(payload_bytes);
+            entry.restored_gdn = false;
+            entry.restored_extra_bytes = 0;
+            self.l2_bytes_used = self.l2_bytes_used.saturating_sub(stripped_bytes);
             self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
             self.pending_gdn_drops.push(HiCacheEvictOp {
                 block_hash: h,

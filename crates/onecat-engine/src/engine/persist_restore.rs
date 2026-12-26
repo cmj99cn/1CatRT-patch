@@ -16,7 +16,7 @@
 // hash is absent from the table is `Missing` too. Keys and the checkpoint catalog come ONLY
 // from this table, never from the entry name.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -36,6 +36,10 @@ use super::persist_restore_validate::{
     blocks_are_clean_reservation, classify_entry_failure, parse_entry_name,
 };
 use super::types::{WorkerCmd, WorkerResult};
+use persist_restore_gate::{GdnRestoreGate, container_label, finish_report};
+
+#[path = "persist_restore_gate.rs"]
+mod persist_restore_gate;
 
 /// Extra coordinator wait on top of `per_entry_limit`: the rank worker self-limits every entry
 /// (double insurance), so this longer timeout only trips when a worker is genuinely stuck.
@@ -48,6 +52,9 @@ pub struct PersistRestoreReport {
     pub skipped: Vec<(String, SkipReason)>,
     pub tokens: u64,
     pub bytes: u64,
+    /// L2 entries restored KV-only because the host GDN buffer cap was already spent at
+    /// plan time (port P3): their KV bytes fully restored, only the GDN segment skipped.
+    pub gdn_downgraded: usize,
     pub ms: u128,
 }
 
@@ -82,6 +89,10 @@ pub(super) struct PersistEntryRestore {
     pub(super) l2_slot: Option<usize>,
     /// L2: the entry carries a host GDN segment (first state segment lands in `gdn_bufs[slot]`).
     pub(super) has_gdn: bool,
+    /// L2: the entry file has a GDN segment but the restore planning gate degraded the
+    /// entry to KV-only (port P3): the rank skips the GDN memcpy and `register_restored`
+    /// registers it without GDN, so metadata and host buffers never diverge.
+    pub(super) gdn_capped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -253,7 +264,7 @@ fn restore_one_entry(
             warn!(entry = %name, rank, error = %err, "persist: restore L2 KV memcpy failed");
             SkipReason::Missing
         })?;
-        if entry.has_gdn {
+        if entry.has_gdn && !entry.gdn_capped {
             over_limit(t0)?;
             let Some(gdn_end) = state_base.checked_add(state_unit) else {
                 return Err(SkipReason::Corrupt);
@@ -294,38 +305,6 @@ fn release_reservations(scheduler: &mut ContinuousScheduler, entry: &PersistEntr
 fn note_skip(skipped: &mut Vec<(String, SkipReason)>, name: &str, reason: SkipReason) {
     warn!(entry = %name, reason = ?reason, "persist: restore skipped entry");
     skipped.push((name.to_string(), reason));
-}
-
-fn container_label(container: Container) -> &'static str {
-    match container {
-        Container::L1 => "L1",
-        Container::L2 => "L2",
-    }
-}
-
-fn finish_report(
-    dir: &Path,
-    index_len: usize,
-    restored: usize,
-    tokens: u64,
-    bytes: u64,
-    skipped: Vec<(String, SkipReason)>,
-    t0: Instant,
-) -> PersistRestoreReport {
-    let ms = t0.elapsed().as_millis();
-    info!(
-        "persist: enabled dir={} index={} restored={restored} skipped={}",
-        dir.display(),
-        index_len,
-        skipped.len()
-    );
-    PersistRestoreReport {
-        restored,
-        skipped,
-        tokens,
-        bytes,
-        ms,
-    }
 }
 
 /// Full RESTOREALL driver (test-direct, mirrors `execute_persist_save_workers`): read the
@@ -381,7 +360,7 @@ fn restore_all_inner(
                 error = %err,
                 "persist: restore skipped whole directory (index unreadable, files kept)"
             );
-            return Ok(finish_report(&request.dir, 0, 0, 0, 0, Vec::new(), t0));
+            return Ok(finish_report(&request.dir, 0, 0, 0, 0, 0, Vec::new(), t0));
         }
     };
     // Chains sidecar: `Ok(None)` and `Err` collapse into the SAME degradation (adjudication 1).
@@ -407,6 +386,14 @@ fn restore_all_inner(
             .map_or(0, |l2| l2.max_bytes().saturating_sub(l2.l2_bytes_used())),
     };
     let plan = plan_restore(&records, request.fingerprint, world, &mut capacity);
+    // Host GDN buffer cap gate (port P3): plan order is hottest-first, so the first
+    // `max_gdn_snapshots - gdn_snapshot_count` GDN entries keep their snapshot and the
+    // rest degrade to KV-only instead of overflowing the engine's `alloc_or_reuse_gdn_buf`
+    // pool (whose LRU would reclaim buffers the metadata still claims).
+    let mut gdn_gate = scheduler.kv_pool.hicache().map_or_else(
+        || GdnRestoreGate::new(0, 0),
+        |l2| GdnRestoreGate::new(l2.max_gdn_snapshots(), l2.gdn_snapshot_count()),
+    );
     for (record, reason) in &plan.skipped {
         // Spec §4/§8: an index-level fingerprint mismatch is Config and must log the exact
         // expected/actual hex pair (this plan gate runs BEFORE any entry header is read, so
@@ -501,6 +488,7 @@ fn restore_all_inner(
             gdn_gpu_slots: Vec::new(),
             l2_slot: None,
             has_gdn,
+            gdn_capped: false,
         };
         match item.record.tier {
             Tier::L1 => {
@@ -545,7 +533,9 @@ fn restore_all_inner(
                 }
             }
             Tier::L2 => {
-                let extra = if has_gdn {
+                let gdn_capped = gdn_gate.denies_gdn(has_gdn, name);
+                job_entry.gdn_capped = gdn_capped;
+                let extra = if has_gdn && !gdn_capped {
                     usize::try_from(header.state_bytes_per_slot).unwrap_or(usize::MAX)
                 } else {
                     0
@@ -730,10 +720,12 @@ fn restore_all_inner(
                 if let Some(l2) = scheduler.kv_pool.hicache_mut() {
                     // Replay the persisted heat byte + DCP shard onto the entry (index v2) so a
                     // restored hot entry keeps ranking hot in `hot_entries`/`radix_digest`.
+                    // A cap-gated entry registers KV-only: no host GDN buffer was filled for
+                    // it, so metadata and the engine's buffer pool stay in lockstep (P3).
                     l2.register_restored(
                         terminal_hash,
                         slot,
-                        has_gdn,
+                        has_gdn && !job_entry.gdn_capped,
                         item.record.last_tick,
                         item.record.freq_estimate,
                         item.record.dcp_shard,
@@ -786,6 +778,7 @@ fn restore_all_inner(
         restored,
         tokens,
         bytes,
+        gdn_gate.downgraded(),
         skipped,
         t0,
     ))

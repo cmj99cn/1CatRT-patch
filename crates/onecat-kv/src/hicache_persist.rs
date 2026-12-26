@@ -79,6 +79,14 @@ impl L2HostHiCache {
     /// orchestration) must fill the host GDN buffer keyed by `l2_slot_id`, otherwise the first
     /// prefetch hit on this entry will bail (`has_gdn=true` 仅注册元数据；调用方（引擎恢复编排）
     /// 必须按 `l2_slot_id` 填充 host GDN buffer，否则该条目首次命中时 prefetch 会 bail).
+    ///
+    /// Cap contract (port P3): a `has_gdn=true` registration counts toward
+    /// [`Self::max_gdn_snapshots`] exactly like a live snapshot, so the `remove`/eviction
+    /// decrements stay balanced and the engine's `alloc_or_reuse_gdn_buf` LRU never reclaims
+    /// a host buffer still claimed by this metadata. The restore planner is expected to
+    /// gate the plan against the cap first (KV-only degradation for over-cap entries);
+    /// a direct over-cap registration self-heals by stripping the oldest GDN claim and
+    /// emitting its drop directive, mirroring the engine LRU.
     pub fn register_restored(
         &mut self,
         block_hash: u64,
@@ -137,6 +145,9 @@ impl L2HostHiCache {
             },
         );
         self.l2_bytes_used = self.l2_bytes_used.saturating_add(total_bytes);
+        if has_gdn {
+            self.record_new_gdn_snapshot(block_hash);
+        }
         self.rebuild_lru_by_last_tick();
     }
 

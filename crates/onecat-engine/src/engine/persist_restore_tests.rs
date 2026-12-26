@@ -240,6 +240,61 @@ fn restore_l2_entry_registers_without_gpu_touch() {
 }
 
 #[test]
+fn restore_gdn_host_buf_cap_degrades_over_cap_entries_to_kv_only() {
+    // Port P3 (ledger ①): restoring N+M GDN-carrying L2 entries with a host GDN buffer
+    // cap of N must give GDN to the hottest N (plan order = `last_tick` descending) and
+    // restore the rest KV-only — never fill the engine's `alloc_or_reuse_gdn_buf` pool
+    // past its cap, where the LRU would reclaim a buffer the metadata still claims.
+    let dir = test_persist_dir("restore-gdn-cap");
+    save_to_dir(&dir, &snapshot_l2_gdn_many(5));
+
+    let mut sched = restore_sched();
+    sched.set_hicache_max_gdn_snapshots(2);
+    let (txs, rxs, handles, logs) = spawn_restore_workers(vec![Duration::ZERO, Duration::ZERO]);
+    let report = execute_persist_restore_workers(
+        &mut sched,
+        &txs,
+        &rxs,
+        &restore_request_for(&dir, Duration::from_secs(5)),
+    )
+    .expect("the cap gate must degrade entries, never fail the restore");
+    shutdown_restore_workers(&txs, handles);
+
+    assert_eq!(report.restored, 5, "skipped: {:?}", report.skipped);
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.gdn_downgraded, 3, "3 entries sit over the cap of 2");
+
+    let hicache = sched.kv_pool.hicache().expect("hicache enabled");
+    assert_eq!(
+        hicache.gdn_snapshot_count(),
+        2,
+        "the cap holds after restore"
+    );
+    // The two hottest entries (ticks 100, 99) keep GDN; ticks 98..96 land KV-only.
+    assert!(hicache.has_gdn_snapshot(0xC000_0000_0000_0001));
+    assert!(hicache.has_gdn_snapshot(0xC000_0000_0000_0002));
+    for i in 3..=5u64 {
+        assert!(
+            !hicache.has_gdn_snapshot(0xC000_0000_0000_0000 + i),
+            "over-cap entry {i} must restore KV-only"
+        );
+    }
+
+    // Every entry still restores its KV bytes, but only the in-cap two ever touch a
+    // host GDN buffer (the degraded ones skip the GDN memcpy on every rank).
+    for log in &logs {
+        let log = log.lock().unwrap();
+        assert_eq!(log.l2_kv.len(), 5, "KV restore is not gated");
+        assert_eq!(
+            log.l2_gdn.len(),
+            2,
+            "only in-cap entries get a host GDN buffer write"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn restore_respects_per_entry_limit() {
     let dir = test_persist_dir("restore-limit");
     // Single-rank archive: the one restore worker's slow first H2D must time out exactly
