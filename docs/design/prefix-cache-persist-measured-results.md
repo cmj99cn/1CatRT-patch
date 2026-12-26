@@ -105,3 +105,25 @@ frontier 等系统性劣化路径；存盘恢复与活体命中路径逐字节�
 **建议第一步**：先跑"split-save 开关前后"预填充吞吐对比（半天窗口），量出 #2129 收益幅度再
 选 1 或 2。证伪实验脚本 `tools/v2/prefix_cache_persist_bug2_falsify.sh`（三长度预测矩阵：
 尾带 17 过 / 尾带 16 分叉 / pass 边界对齐过）可先于任何修复验证机制归因。
+
+## 6. v2.1.0 移植复验（2026-12-26，分支 `feat/prefix-cache-persist-v2.1`）
+
+- **门禁**：cmake 238 targets；cargo test 1433/1433；fmt / clippy -D / release --locked /
+  hygiene `--all --strict-fmt` / `--check-elf` / `audit-ptx --strict`（全 kernel local=0B）/
+  shellcheck `--severity=error` / **ctest 47/47** 全绿。
+- **升级语义**：旧存档由 build 指纹自然拒绝（`ONECAT_ABI_VERSION` 20302→20400），升级后
+  须重存盘一次——设计行为。index v2 追加 `freq_estimate(u8)` + `dcp_shard(u8)`。
+- **e2e**（`prefix-cache-persist-e2e-20261226-200154`）：saveall 1/1 条目 / 848 tokens /
+  431 MB / ~1.3 s；warm `restored=1 skipped=0 gdn_downgraded=0`；**2 iterations × 6 rounds
+  逐字节一致于活体 warm-hit 基线 PASS**；cold_vs_restored 0/6 观测。
+- **bench**（`prefix-cache-persist-bench-20261226-200442`）：
+  - 预填充（round2 冷跑 4k/17.5k/43k）：**7393 / 6984 / 7035 tok/s**
+  - 解码（思考开 8192 预算）：349 / 535 / 551 tok/s；关思考 `enable_thinking=false`：
+    508 / 431 / 698 tok/s（3 任务均在 2048 内完成且 rustfmt 全过）
+  - TTFT 冷 0.77 / 2.57 / 6.31 s → 命中 **0.18 s（14.1×）**；命中率 **81.8%**
+  - S4：18 条目 / 244880 tokens / 5.39 GB / 16.4 s，重启 restored=18、首问命中；
+    **hard_gate 5/6 逐字节一致（命中边界相同下）** + 1/6 boundary_drift 观测（q2 终态存档
+    比中途 warm 基线深 16 token）+ cold_vs_restored 2/6 观测；syntax_ok 4/5（content=4
+    fallback=1 no-code=13，gate=rustfmt-2024）
+- **验收口径**：硬不变量=restored == 活体 warm-hit（条件于相同 cached_tokens），
+  restored/cold 差异按 §5 的 split-save 机制仅作观测，详见 spec §7/§9。
