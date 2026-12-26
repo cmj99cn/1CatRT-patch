@@ -91,6 +91,17 @@ make_body() {
       max_tokens: $t, stream: true, stream_options: {include_usage: true}}' >"$1"
 }
 
+# make_body_nothink — make_body + "enable_thinking": false (S2b control arm). Per-request
+# control verified in onecat-serve: openai.rs:86 resolve_openai_thinking_controls ->
+# chat_templates_builtin.rs resolve_qwen4_reasoning_effort renders "Reasoning effort is set to
+# off." and parsers pass raw text straight to the content channel (parsers/mod.rs:634).
+make_body_nothink() {
+  jq -n --arg sm "$served_model" --rawfile c "$2" --arg q "$3" --argjson t "$4" \
+    '{model: $sm, messages: [{role: "user", content: ($c + "\n\n" + $q)}], temperature: 0,
+      max_tokens: $t, stream: true, stream_options: {include_usage: true},
+      enable_thinking: false}' >"$1"
+}
+
 # fenced_blocks $1=file -> stdout the concatenated ``` fenced blocks (empty when the file has
 # no complete fence).
 fenced_blocks() {

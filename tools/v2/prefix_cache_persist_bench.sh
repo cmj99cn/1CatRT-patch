@@ -6,8 +6,8 @@
 #   S1 prefill tok/s — 3 context tiers (~4k/~16k/~48k tokens, token counts read back from measured
 #      usage), max_tokens=1, 2 runs per tier, round 2 is the headline; every prompt carries a
 #      unique first-line marker so BOTH runs miss the radix cache (round 1 only excludes one-shot
-#      effects). | S2 decode tok/s — 3 generation tasks, max_tokens=2048 (reasoning-model-sized
-#      budget: 512 got fully eaten by the reasoning channel, leaving content empty). |
+#      effects). | S2 decode tok/s — 3 generation tasks, max_tokens=8192. | S2b control — same
+#      3 tasks with enable_thinking=false (per-request thinking-off, max_tokens=2048). |
 #      S3 prefix-cache hit
 #      rate — one canonical ~16k context + 6 small questions, hit = Σcached_tokens/Σprompt_tokens
 #      from usage.prompt_tokens_details, plus warm TTFT vs S1 cold TTFT. | S4 persist loop —
@@ -191,7 +191,7 @@ done
 echo "S1 口径: 每档取第 2 次冷跑（prompt 首行唯一 marker，两次均绕开 radix 缓存；第 1 次仅排除一次性效应）" |
   tee -a "$summary"
 
-echo "=== S2 decode: 3 coding tasks (max_tokens=2048, reasoning-sized budget) ==="
+echo "=== S2 decode: 3 coding tasks (max_tokens=8192) + S2b control (enable_thinking=false, 2048) ==="
 # shellcheck disable=SC2016  # Rust format braces in prompt text must NOT be expanded by bash
 s2p1='在 1CatRT 的 crates/onecat-kv/src/persist/format.rs 语境下（该模块用 format!("{terminal_hash:016x}.r{rank}.bin") 生成 entry 文件名），编写一个 Rust 函数：
 `pub fn parse_entry_file_name(name: &str) -> Option<(u64, u32)>`，解析 `<16位小写hex>.r<rank>.bin`，返回 (terminal_hash, rank)，非法名字返回 None。
@@ -231,13 +231,19 @@ pub fn parse_header(bytes: &[u8]) -> Option<(u64, u64)> {
 ```'
 s2prompts=("$s2p1" "$s2p2" "$s2p3")
 S2_DECODE=()
+S2B_DECODE=()
 for task in 1 2 3; do
   printf '%s' "${s2prompts[task - 1]}" >"$run_dir/prompts/s2.task$task.txt"
-  make_body "$run_dir/bodies/s2.task$task.json" "$run_dir/prompts/s2.task$task.txt" "" 2048
+  make_body "$run_dir/bodies/s2.task$task.json" "$run_dir/prompts/s2.task$task.txt" "" 8192
   stream_request "$run_dir/bodies/s2.task$task.json" "$run_dir/raw/s2.task$task.sse" \
     "$run_dir/outputs/s2.task$task.txt" "$run_dir/outputs/s2.task$task.reasoning.txt"
-  record_row s2_decode "task$task" 2048
+  record_row s2_decode "task$task" 8192
   S2_DECODE[$task]=$R_DTPS
+  make_body_nothink "$run_dir/bodies/s2b.task$task.json" "$run_dir/prompts/s2.task$task.txt" "" 2048
+  stream_request "$run_dir/bodies/s2b.task$task.json" "$run_dir/raw/s2b.task$task.sse" \
+    "$run_dir/outputs/s2b.task$task.txt" "$run_dir/outputs/s2b.task$task.reasoning.txt"
+  record_row s2b_nothink "task$task" 2048
+  S2B_DECODE[$task]=$R_DTPS
 done
 
 echo "=== S3 cache hit: canonical 16k context + 6 small questions (max_tokens=128) ==="
@@ -298,7 +304,8 @@ QC_FALLBACK=0
 QC_NOCODE=0
 # Scan generation-task outputs only: s1 rows are max_tokens=1 prefill probes, counting their
 # no-code would dilute the real quality signal.
-for f in "$run_dir"/outputs/s2.task*.txt "$run_dir"/outputs/s3.q*.txt "$run_dir"/outputs/s4.q*.txt; do
+for f in "$run_dir"/outputs/s2.task*.txt "$run_dir"/outputs/s2b.task*.txt \
+  "$run_dir"/outputs/s3.q*.txt "$run_dir"/outputs/s4.q*.txt; do
   case "$f" in *.reasoning.txt) continue ;; esac
   res=$(quality_file "$f")
   channel=${res%% *}
@@ -326,14 +333,15 @@ echo "=== summary ==="
   awk -v p1="${S1_PTOK[1]}" -v t1="${S1_TTFT[1]}" -v p2="${S1_PTOK[2]}" -v t2="${S1_TTFT[2]}" \
     -v p3="${S1_PTOK[3]}" -v t3="${S1_TTFT[3]}" \
     'BEGIN { printf "prefill_toks_per_s (round2 cold): t1=%.1f t2=%.1f t3=%.1f\n", p1 / t1, p2 / t2, p3 / t3 }'
-  echo "decode_toks_per_s: task1=${S2_DECODE[1]} task2=${S2_DECODE[2]} task3=${S2_DECODE[3]}"
+  echo "decode_toks_per_s (S2, thinking on): task1=${S2_DECODE[1]} task2=${S2_DECODE[2]} task3=${S2_DECODE[3]}"
+  echo "s2b_decode_toks_per_s (S2b, enable_thinking=false): task1=${S2B_DECODE[1]} task2=${S2B_DECODE[2]} task3=${S2B_DECODE[3]}"
   echo "ttft_cold_s: t1=${S1_TTFT[1]} t2=${S1_TTFT[2]} t3=${S1_TTFT[3]} | ttft_warm_s(q2-q6)=${S3_WARM_TTFT}"
   awk -v c="${S1_TTFT[2]}" -v w="$S3_WARM_TTFT" \
     'BEGIN { printf "warm-vs-cold t2 TTFT speedup: %.1fx\n", c / w }'
   echo "cache_hit_rate (S3, Σcached/Σprompt): ${S3_HIT_RATE}%  cached=$S3_CACHED prompt=$S3_PROMPT"
   echo "S4 restore: restored=$restored first_q_cached=yes replay_byte_identical=6/6"
   echo "syntax_ok: $QC_N/$QC_M (channel stats: content=$QC_CONTENT fallback=$QC_FALLBACK no-code=$QC_NOCODE) gate=$QC_MODE"
-  echo "S2 decode 口径: completion_tokens 覆盖 reasoning+content 双通道 token（同速解码），预算 max_tokens=2048。"
+  echo "S2/S2b decode 口径: completion_tokens 覆盖 reasoning+content 双通道 token（同速解码）；S2 预算 8192（思考开），S2b 预算 2048 + enable_thinking=false（对照组：content 通道直接产出代码 + TTFT/decode 变化）。"
   echo "口径: TTFT=首个 SSE data 块到达时刻; prefill=prompt_tokens/TTFT 取每档第 2 次冷跑(marker 保证冷); decode=(completion-1)/(总耗时-TTFT); token 数全部取 usage 实测。"
 } | tee -a "$summary"
 echo "PASS: S1-S4 complete. Artifacts: $run_dir"
