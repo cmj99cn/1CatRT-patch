@@ -326,6 +326,85 @@ fn save_respects_timeout() {
     let _ = fs::remove_dir_all(&model_dir);
 }
 
+/// P4-FIX production-topology pin: the v2.1.0 e2e launch (`UnifiedActiveSparse` +
+/// host-backed KV pool) budgets the scheduler L2 prefix tier at 0, so the rank never
+/// allocates a `RankHiCacheHost` and every persist entry is `Tier::L1` with empty L2 slot
+/// lists. The executor must not route such entries through the L2 read paths at all —
+/// the real none-slab source rejects any L2 read, which used to fail the WHOLE saveall
+/// with a misleading "save job contains L2 entries" error (GPU log 2026-12-26).
+#[test]
+fn save_writes_l1_entries_on_none_slab_tiered_rank() {
+    let dir = test_persist_dir("none-slab-tiered");
+    fs::create_dir_all(&dir).unwrap();
+    let keys: Vec<u64> = (0..4u64).map(|i| 0xB000_0000_0000_000B + i).collect();
+    let paths = vec![RadixPathRecord {
+        keys: keys.clone(),
+        blocks: (0..4i32).collect(),
+        last_tick: 5,
+    }];
+    let checkpoints = vec![CheckpointRecord {
+        block_hash: keys[3],
+        token_count: 16,
+        tier: CheckpointTier::Endpoint,
+        is_fork: false,
+        hit_count: 1,
+        last_tick: 5,
+    }];
+    let snapshot = PersistSnapshot {
+        manifest: build_save_manifest(
+            &paths,
+            &checkpoints,
+            &[],
+            4,
+            KV_BYTES_PER_BLOCK as u64,
+            GDN_BYTES_PER_SLOT as u64,
+        ),
+        checkpoints,
+        adaptive: AdaptiveCounters::default(),
+        kv_bytes_per_block: KV_BYTES_PER_BLOCK as u64,
+        state_bytes_per_slot: GDN_BYTES_PER_SLOT as u64,
+        gdn_slots: HashMap::from([(keys[3], 7i32)]),
+    };
+    let request = request_for(&dir, Duration::from_secs(10));
+    let (job, skipped) = plan_save_entries(
+        &snapshot,
+        &request,
+        1,
+        &FixedProbe {
+            disk: None,
+            ram: None,
+        },
+    );
+    assert!(
+        skipped.is_empty(),
+        "budget-disabled L2 topology must plan cleanly: {skipped:?}"
+    );
+    assert_eq!(job.entries.len(), 1);
+    let entry = &job.entries[0];
+    assert_eq!(entry.tier, Tier::L1);
+    assert!(
+        entry.l2_slots.is_empty() && entry.gdn_l2_slots.is_empty(),
+        "no scheduler L2 exists without a host slab"
+    );
+    assert_eq!(entry.gdn_gpu_slots, vec![7]);
+
+    let mut source = NoneSlabSource;
+    let (written, skipped) = run_rank_save(&job, 0, &mut source).expect("rank save ok");
+    assert!(
+        skipped.is_empty(),
+        "a none-slab rank must still save L1+GDN entries: {skipped:?}"
+    );
+    assert_eq!(written.len(), 1);
+    assert!(written[0].1 > 0, "must write real bytes");
+
+    let (header, payload, _crc) =
+        read_entry(&dir.join(entry_file_name(written[0].0, 0)), 0, 1).expect("valid entry file");
+    assert_eq!(header.tier, Tier::L1);
+    assert_eq!(header.block_count, 4);
+    assert_eq!(header.state_slot_count, 1);
+    assert_eq!(payload.len(), 4 * KV_BYTES_PER_BLOCK + GDN_BYTES_PER_SLOT);
+}
+
 #[test]
 fn save_streams_payload_chunks_to_tmp() {
     // Reviewer pin: the SAVE path must append every payload chunk straight to

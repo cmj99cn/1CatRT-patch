@@ -78,7 +78,9 @@ impl<'a> GpuRankRestoreSink<'a> {
     fn host_mut(&mut self) -> Result<&mut RankHiCacheHost> {
         self.host.as_deref_mut().ok_or_else(|| {
             anyhow!(
-                "restore job contains L2 entries but this rank never allocated a host HiCache slab"
+                "restore job requests an L2 slot but this rank has no host HiCache slab \
+                 (prefix L2 tier is budget-disabled by HostKvPlan; an L2-bearing manifest \
+                 means the archive and the rank buffer topology disagree)"
             )
         })
     }

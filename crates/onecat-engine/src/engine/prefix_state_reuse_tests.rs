@@ -383,4 +383,65 @@ mod startup_gates {
         assert!(rank_hicache_slab_enabled(&plan, &dense, 0, 0));
         assert!(!rank_state_slab_enabled(&plan, &dense, 0, 0));
     }
+
+    #[test]
+    fn unified_active_sparse_host_backed_zero_budget_disables_scheduler_l2() {
+        use super::super::host_kv_slab::{SchedulerRebuildConfig, effective_prefix_hicache_bytes};
+        use onecat_plan::{HostKvPlan, HostKvTierMode};
+
+        // P4-FIX single-source pin: the e2e Qwen4 production launch is `UnifiedActiveSparse`
+        // with a host-backed KV pool (`l1_hot < usable`). The shared budget predicate yields 0
+        // there, and that same budget gates BOTH `RankHiCacheHost::alloc` (no host slab) and
+        // `scheduler.enable_hicache` (no L2 metadata) — persist can therefore never meet an
+        // L2 entry on a rank without a slab.
+        let mut plan = l2_plan();
+        plan.host_kv = HostKvPlan {
+            mode: HostKvTierMode::UnifiedActiveSparse,
+            total_host_ram_bytes: 32 << 30,
+            active_host_bytes_per_rank: 12 << 30,
+            prefix_hicache_bytes_per_rank: 20 << 30,
+            total_virtual_blocks: 154_866,
+            l1_hot_virtual_blocks: 113_727,
+            total_capacity_tokens: 154_866 * 16,
+            l1_hot_capacity_tokens: 113_727 * 16,
+            kv_replica_group_size: 1,
+        };
+        assert_eq!(effective_prefix_hicache_bytes(&plan, 2, true), 0);
+        assert_eq!(effective_prefix_hicache_bytes(&plan, 2, false), 12 << 30);
+
+        let sched_cfg = SchedulerRebuildConfig {
+            block_size: 4,
+            max_concurrency: 4,
+            prefill_chunk: 32,
+            max_context: 128,
+            vocab_size: 64,
+            hidden_size: 4,
+            allow_prefix_reuse_base: true,
+            has_gdn: true,
+            model_family: onecat_plan::ModelFamily::Qwen4Moe,
+            hicache_cpu_gb: 32.0,
+            spec_dynamic: false,
+            configured_mtp_steps: 0,
+            uses_ngram_drafter: false,
+            tp_size: 2,
+            dcp_size: 1,
+            eos_token_ids: vec![63],
+            prefill_lane: None,
+            scheduler_policy: Default::default(),
+        };
+        let off = sched_cfg.build_tiered(64, 64, 0, 64, 61, 0, 0, 0, 64, 64);
+        assert!(
+            off.prefix_reuse_enabled(),
+            "L1 prefix reuse survives a zero prefix-L2 budget"
+        );
+        assert!(
+            !off.prefix_l2_enabled(),
+            "budget 0 must leave the scheduler L2 tier off"
+        );
+        let on = sched_cfg.build_tiered(64, 64, 1 << 20, 64, 61, 0, 0, 0, 64, 64);
+        assert!(
+            on.prefix_l2_enabled(),
+            "a non-zero budget re-enables the scheduler L2 tier"
+        );
+    }
 }

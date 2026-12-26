@@ -58,6 +58,13 @@ pub struct PersistSnapshot {
 }
 
 impl ContinuousScheduler {
+    /// Whether the scheduler's L2 host prefix tier (`L2HostHiCache`) is active. The same
+    /// `effective_prefix_hicache_bytes` budget predicate gates the engine's `RankHiCacheHost`
+    /// slab allocation, so persist treats this as the single source of truth for L2 bytes.
+    pub fn prefix_l2_enabled(&self) -> bool {
+        self.kv_pool.hicache().is_some()
+    }
+
     /// Aggregates the four cache tiers into per-save metadata (pure CPU, never touches the GPU).
     pub fn persist_snapshot(&self) -> PersistSnapshot {
         let paths = self.kv_pool.persist_snapshot_l1();

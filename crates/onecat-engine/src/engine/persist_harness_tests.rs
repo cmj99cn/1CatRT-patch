@@ -195,6 +195,53 @@ impl RankPersistSource for FakeSource {
     }
 }
 
+/// Models a v2.1.0 tiered production rank (`UnifiedActiveSparse` + host-backed KV pool):
+/// the shared budget predicate grants the scheduler L2 prefix tier 0 bytes, so the rank
+/// never allocates a `RankHiCacheHost` and — exactly like `GpuRankPersistSource` with
+/// `host: None` — EVERY L2 read bails, empty slot list or not. The executor must never
+/// route an entry with empty L2 lists here (GPU P4 e2e regression pin).
+pub(super) struct NoneSlabSource;
+
+impl RankPersistSource for NoneSlabSource {
+    fn read_l1_blocks(
+        &mut self,
+        blocks: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for &block in blocks {
+            emit(&fake_bytes(u64::from(block as u32)))?;
+        }
+        Ok(())
+    }
+
+    fn read_l1_states(
+        &mut self,
+        slots: &[i32],
+        emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for &slot in slots {
+            emit(&fake_bytes(u64::from(slot as u32)))?;
+        }
+        Ok(())
+    }
+
+    fn read_l2_blocks(
+        &mut self,
+        _slot_ids: &[usize],
+        _emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("save job requests L2 KV slots but this rank has no host HiCache slab")
+    }
+
+    fn read_l2_states(
+        &mut self,
+        _slot_ids: &[usize],
+        _emit: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("save job requests L2 GDN slots but this rank has no host HiCache slab")
+    }
+}
+
 pub(super) fn fake_saved(
     written: Vec<(u64, u64)>,
     skipped: Vec<(u64, SkipReason)>,
