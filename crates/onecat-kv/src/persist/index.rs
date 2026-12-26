@@ -7,6 +7,8 @@
 //     name_len: u16 | name bytes
 //     | token_count: u64 | bytes: u64 | last_tick: u64
 //     | tier: u8 (0 = L1, 1 = L2) | fingerprint: u128
+//     | freq_estimate: u8 (v2; L2 entry hit count saturated, 0 for L1)
+//     | dcp_shard: u8 (v2; DCP shard owning the L2 block, 0 when dcp_size == 1)
 //   }
 //   index_checksum: u64 (FNV-1a 64 over all preceding bytes)
 //
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::format::{checksum, write_atomic};
-use super::{FORMAT_VERSION, INDEX_MAGIC, Tier};
+use super::{INDEX_MAGIC, INDEX_VERSION, Tier};
 
 const PREFIX_LEN: usize = 8 + 4 + 4;
 const CHECKSUM_LEN: usize = 8;
@@ -33,6 +35,12 @@ pub struct IndexRecord {
     pub last_tick: u64,
     pub tier: Tier,
     pub fingerprint: u128,
+    /// L2 entry heat (prefetch hit count saturated to u8); 0 for L1 records, whose checkpoint
+    /// heat is persisted through `chains.bin` and replayed by `restore_checkpoint`.
+    pub freq_estimate: u8,
+    /// DCP shard owning the L2 block (0 when `dcp_size == 1`); restore passes it through to
+    /// `register_restored` (cross-restart DCP>1 semantics re-check is a P3 review item).
+    pub dcp_shard: u8,
 }
 
 pub fn index_path(dir: &Path) -> PathBuf {
@@ -80,7 +88,7 @@ fn encode_index(records: &[IndexRecord]) -> Result<Vec<u8>> {
 
     let mut encoded = Vec::new();
     encoded.extend_from_slice(&INDEX_MAGIC.to_le_bytes());
-    encoded.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    encoded.extend_from_slice(&INDEX_VERSION.to_le_bytes());
     encoded.extend_from_slice(&entry_count.to_le_bytes());
     for record in ordered {
         let name_len = u16::try_from(record.name.len())
@@ -92,6 +100,8 @@ fn encode_index(records: &[IndexRecord]) -> Result<Vec<u8>> {
         encoded.extend_from_slice(&record.last_tick.to_le_bytes());
         encoded.push(tier_to_byte(record.tier));
         encoded.extend_from_slice(&record.fingerprint.to_le_bytes());
+        encoded.push(record.freq_estimate);
+        encoded.push(record.dcp_shard);
     }
     let index_checksum = checksum(&encoded);
     encoded.extend_from_slice(&index_checksum.to_le_bytes());
@@ -111,8 +121,8 @@ fn decode_index(bytes: &[u8]) -> Result<Vec<IndexRecord>> {
         bail!("invalid persist index magic: expected {INDEX_MAGIC:#018x}, got {magic:#018x}");
     }
     let version = u32::from_le_bytes(read_fixed::<4>(bytes, 8, "version")?);
-    if version != FORMAT_VERSION {
-        bail!("unsupported persist index version: expected {FORMAT_VERSION}, got {version}");
+    if version != INDEX_VERSION {
+        bail!("unsupported persist index version: expected {INDEX_VERSION}, got {version}");
     }
 
     let body_end = bytes.len() - CHECKSUM_LEN;
@@ -157,6 +167,14 @@ fn decode_index(bytes: &[u8]) -> Result<Vec<IndexRecord>> {
         cursor += 1;
         let fingerprint = u128::from_le_bytes(read_fixed::<16>(body, cursor, "fingerprint")?);
         cursor += 16;
+        let freq_estimate = *body
+            .get(cursor)
+            .ok_or_else(|| anyhow!("truncated persist index while reading freq_estimate"))?;
+        cursor += 1;
+        let dcp_shard = *body
+            .get(cursor)
+            .ok_or_else(|| anyhow!("truncated persist index while reading dcp_shard"))?;
+        cursor += 1;
 
         records.push(IndexRecord {
             name,
@@ -165,6 +183,8 @@ fn decode_index(bytes: &[u8]) -> Result<Vec<IndexRecord>> {
             last_tick,
             tier: tier_from_byte(tier_byte)?,
             fingerprint,
+            freq_estimate,
+            dcp_shard,
         });
     }
     if cursor != body.len() {

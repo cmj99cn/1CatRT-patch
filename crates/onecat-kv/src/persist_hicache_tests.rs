@@ -3,6 +3,9 @@
 // reservation/registration and budget accounting, plus the `PagedKvPool` hicache
 // restore plumbing (no DMA emission on restore, GDN slot attach D2H).
 
+use super::build_save_manifest;
+use super::index::{IndexRecord, read_index, write_index};
+use super::testutil::TestDir;
 use crate::block_pool::PagedKvPool;
 use crate::hicache::{
     HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCachePrefetchOp, L2EntryRecord, L2HostHiCache,
@@ -47,6 +50,7 @@ fn l2_snapshot_lists_used_slots() {
             last_tick: ticks[&0xBEEF].0,
             hit_count: ticks[&0xBEEF].1,
             has_gdn: false,
+            dcp_shard: 0,
         }
     );
     assert_eq!(a.hit_count, 1, "prefetch increments hit_count");
@@ -60,6 +64,7 @@ fn l2_snapshot_lists_used_slots() {
             last_tick: ticks[&0xCAFE].0,
             hit_count: 0,
             has_gdn: true,
+            dcp_shard: 0,
         }
     );
     assert_eq!(b.slot_id, 1);
@@ -75,11 +80,16 @@ fn register_restored_makes_prefetch_plannable() {
     let mut l2 = L2HostHiCache::new(4 * bpb, bpb);
     let hash = 0xABCDu64;
     let slot = l2.reserve_slot_for_restore(0).unwrap();
-    l2.register_restored(hash, slot, true, 42);
+    l2.register_restored(hash, slot, true, 42, 7, 2);
 
     assert!(l2.contains(hash));
     assert_eq!(l2.slot_of(hash), Some(slot));
     assert!(l2.has_gdn_snapshot(hash));
+    assert_eq!(
+        l2.dcp_shard_of(hash),
+        Some(2),
+        "the persisted DCP shard must be passed through onto the entry"
+    );
     let op = l2
         .plan_prefetch(hash, 7, Some(3))
         .expect("restored L2 entry must be prefetch-plannable");
@@ -101,11 +111,15 @@ fn register_restored_makes_prefetch_plannable() {
         snapshot[0].last_tick, 43,
         "restored last_tick seeds the clock and prefetch advances it"
     );
+    assert_eq!(
+        snapshot[0].hit_count, 8,
+        "restored freq_estimate seeds hit_count (7) and prefetch adds one"
+    );
 
     // Duplicate registration is idempotent: the existing entry wins and the extra reserved
-    // slot is recycled instead of leaking.
+    // slot is recycled instead of leaking. A lower replayed heat (1 < 8) never lowers it.
     let duplicate_slot = l2.reserve_slot_for_restore(0).unwrap();
-    l2.register_restored(hash, duplicate_slot, false, 99);
+    l2.register_restored(hash, duplicate_slot, false, 99, 1, 0);
     assert_eq!(l2.l2_blocks_stored(), 1);
     let after_dup = l2.snapshot_l2();
     assert_eq!(after_dup.len(), 1);
@@ -113,17 +127,27 @@ fn register_restored_makes_prefetch_plannable() {
     assert_eq!(after_dup[0].last_tick, 43);
     assert!(after_dup[0].has_gdn);
     assert_eq!(
+        after_dup[0].hit_count, 8,
+        "a lower replayed freq_estimate must not lower the live counter"
+    );
+    assert_eq!(
         l2.reserve_slot_for_restore(0),
         Some(duplicate_slot),
         "recycled duplicate slot must be reusable"
+    );
+    l2.register_restored(hash, slot, false, 99, 20, 0);
+    assert_eq!(
+        l2.snapshot_l2()[0].hit_count,
+        20,
+        "a higher replayed freq_estimate must raise the live counter (max write)"
     );
 
     // Saved ticks drive LRU order after restore: the older restored entry is evicted first.
     let mut ordered = L2HostHiCache::new(2 * bpb, bpb);
     let newer_slot = ordered.reserve_slot_for_restore(0).unwrap();
-    ordered.register_restored(0x20, newer_slot, false, 50);
+    ordered.register_restored(0x20, newer_slot, false, 50, 0, 0);
     let older_slot = ordered.reserve_slot_for_restore(0).unwrap();
-    ordered.register_restored(0x10, older_slot, false, 10);
+    ordered.register_restored(0x10, older_slot, false, 10, 0, 0);
     assert_eq!(
         ordered
             .snapshot_l2()
@@ -154,7 +178,7 @@ fn register_restored_respects_byte_budget() {
         None,
         "an unregistered reservation consumes the only slot"
     );
-    l2.register_restored(0x51, 0, false, 1);
+    l2.register_restored(0x51, 0, false, 1, 0, 0);
 
     assert_eq!(
         l2.reserve_slot_for_restore(bpb),
@@ -183,14 +207,14 @@ fn register_restored_respects_byte_budget() {
         "LRU entry must be evicted to make room"
     );
     assert!(full.contains(0x2));
-    full.register_restored(0x3, recycled, false, 10);
+    full.register_restored(0x3, recycled, false, 10, 0, 0);
     assert_eq!(full.l2_blocks_stored(), 2);
     assert_eq!(full.l2_bytes_used(), 2 * bpb);
 
     // extra_bytes declared at reservation time is charged to l2_bytes_used after registration.
     let mut tracked = L2HostHiCache::new(3 * bpb, bpb);
     let tracked_slot = tracked.reserve_slot_for_restore(bpb).unwrap();
-    tracked.register_restored(0x77, tracked_slot, true, 10);
+    tracked.register_restored(0x77, tracked_slot, true, 10, 0, 0);
     assert_eq!(
         tracked.l2_bytes_used(),
         2 * bpb,
@@ -210,7 +234,7 @@ fn register_restored_respects_byte_budget() {
     // the restored entry even though two KV blocks alone would have fit.
     let mut evicting = L2HostHiCache::new(3 * bpb, bpb);
     let restored_slot = evicting.reserve_slot_for_restore(bpb).unwrap();
-    evicting.register_restored(0x77, restored_slot, true, 10);
+    evicting.register_restored(0x77, restored_slot, true, 10, 0, 0);
     evicting.record_evict(0xAA, 0, None, None).unwrap();
     assert_eq!(evicting.l2_bytes_used(), 3 * bpb);
     assert_eq!(
@@ -235,7 +259,7 @@ fn register_restored_does_not_emit_dma_ops() {
             .hicache_mut()
             .expect("hicache must be enabled on the pool");
         let slot = l2.reserve_slot_for_restore(0).unwrap();
-        l2.register_restored(hash, slot, true, 77);
+        l2.register_restored(hash, slot, true, 77, 0, 0);
         slot
     };
 
@@ -266,7 +290,7 @@ fn record_evict_after_restore_replaces_reserved_extra_bytes() {
     let bpb = 1024usize;
     let mut l2 = L2HostHiCache::new(2 * bpb, bpb);
     let slot = l2.reserve_slot_for_restore(bpb).unwrap();
-    l2.register_restored(0x99, slot, true, 1);
+    l2.register_restored(0x99, slot, true, 1, 0, 0);
     assert_eq!(l2.l2_bytes_used(), 2 * bpb);
 
     let payload = vec![0xCD; bpb];
@@ -293,7 +317,7 @@ fn attach_gdn_payload_after_restore_does_not_double_count() {
     let bpb = 1024usize;
     let mut l2 = L2HostHiCache::new(2 * bpb, bpb);
     let slot = l2.reserve_slot_for_restore(bpb).unwrap();
-    l2.register_restored(0x88, slot, true, 1);
+    l2.register_restored(0x88, slot, true, 1, 0, 0);
     assert_eq!(l2.l2_bytes_used(), 2 * bpb);
 
     let payload = vec![0xAB; bpb];
@@ -322,7 +346,7 @@ fn restored_gdn_entry_emits_d2h_op_when_gdn_slot_arrives() {
     let slot = {
         let l2 = pool.hicache_mut().unwrap();
         let slot = l2.reserve_slot_for_restore(0).unwrap();
-        l2.register_restored(hash, slot, true, 5);
+        l2.register_restored(hash, slot, true, 5, 0, 0);
         assert!(l2.has_gdn_snapshot(hash));
         assert!(
             !l2.has_live_gdn_slot(hash),
@@ -346,4 +370,135 @@ fn restored_gdn_entry_emits_d2h_op_when_gdn_slot_arrives() {
     assert_eq!(pool.hicache().unwrap().gdn_snapshot_slot(hash), Some(7));
     assert!(pool.hicache().unwrap().has_live_gdn_slot(hash));
     assert!(pool.take_prefetch_ops().is_empty());
+}
+
+#[test]
+fn l2_heat_roundtrips_through_the_persist_index_value_by_value() {
+    let bpb = 1024usize;
+    let dir = TestDir::new("l2-heat-index-roundtrip");
+    let mut l2 = L2HostHiCache::new(4 * bpb, bpb);
+    l2.record_evict(0xA001, 0, None, None).unwrap();
+    l2.record_evict(0xB001, 1, None, None).unwrap();
+    // Real heat: three prefetch hits on the hot entry, none on the cold one.
+    for dst in 0..3usize {
+        let op = l2.plan_prefetch(0xA001, dst, None).unwrap();
+        l2.unpin_prefetch_ops(&[op]);
+    }
+
+    let manifest = build_save_manifest(&[], &[], &l2.snapshot_l2(), 16, bpb as u64, 0);
+    let records: Vec<IndexRecord> = manifest
+        .entries
+        .iter()
+        .map(|entry| IndexRecord {
+            name: format!("{:016x}", entry.terminal_hash),
+            token_count: entry.token_count,
+            bytes: bpb as u64,
+            last_tick: entry.last_tick,
+            tier: entry.tier,
+            fingerprint: 0,
+            freq_estimate: entry.freq_estimate,
+            dcp_shard: entry.dcp_shard,
+        })
+        .collect();
+    write_index(dir.path(), &records).unwrap();
+
+    let got = read_index(dir.path()).unwrap();
+    let hot = got.iter().find(|r| r.name == "000000000000a001").unwrap();
+    let cold = got.iter().find(|r| r.name == "000000000000b001").unwrap();
+    assert_eq!(
+        hot.freq_estimate, 3,
+        "hot entry heat must round-trip exactly"
+    );
+    assert_eq!(cold.freq_estimate, 0, "cold entry must stay cold");
+
+    // Replaying the index into a fresh pool restores the entry heat (no re-warming needed).
+    let mut revived = L2HostHiCache::new(4 * bpb, bpb);
+    for record in &got {
+        let slot = revived.reserve_slot_for_restore(0).unwrap();
+        revived.register_restored(
+            u64::from_str_radix(&record.name, 16).unwrap(),
+            slot,
+            false,
+            record.last_tick,
+            record.freq_estimate,
+            record.dcp_shard,
+        );
+    }
+    let hits: std::collections::HashMap<u64, u64> = revived
+        .hot_entries()
+        .into_iter()
+        .map(|(hash, _, hits)| (hash, hits))
+        .collect();
+    assert_eq!(hits[&0xA001], 3);
+    assert_eq!(hits[&0xB001], 0);
+}
+
+#[test]
+fn restored_hot_entry_outlives_cold_entry_under_real_eviction() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(3 * bpb, bpb);
+    // Restore a hot entry (saved heat 9, recent tick 90) and a cold one (heat 0, tick 5),
+    // then fill the pool so the next eviction runs the real `evict_one_lru` path.
+    let hot_slot = l2.reserve_slot_for_restore(0).unwrap();
+    l2.register_restored(0xE071, hot_slot, false, 90, 9, 0);
+    let cold_slot = l2.reserve_slot_for_restore(0).unwrap();
+    l2.register_restored(0xC01D, cold_slot, false, 5, 0, 0);
+    l2.record_evict(0xF1E1, 7, None, None).unwrap();
+    assert_eq!(l2.l2_blocks_stored(), 3);
+
+    let op = l2
+        .record_evict(0xF2E2, 8, None, None)
+        .expect("pool pressure must evict, not refuse");
+    assert_eq!(op.block_hash, 0xF2E2);
+    assert!(
+        l2.contains(0xE071),
+        "restored hot entry must not be the first victim"
+    );
+    assert!(
+        !l2.contains(0xC01D),
+        "restored cold entry (oldest saved tick) must be evicted first"
+    );
+    assert_eq!(l2.metrics().l2_evictions, 1);
+
+    // Next pressure takes the older restored hot entry before the freshly evicted blocks.
+    l2.record_evict(0xF3E3, 9, None, None).unwrap();
+    assert!(!l2.contains(0xE071));
+    assert!(l2.contains(0xF1E1));
+    assert!(l2.contains(0xF2E2));
+}
+
+#[test]
+fn restored_freq_ranks_hot_above_cold_in_digest() {
+    let bpb = 512usize;
+    let mut pool = PagedKvPool::new(4, 4, true);
+    pool.enable_hicache(4 * bpb, bpb);
+    // Same saved tick, different saved heat: the replayed freq alone decides the order that
+    // `radix_digest` publishes to the router affinity table.
+    let cold_slot = pool
+        .hicache_mut()
+        .unwrap()
+        .reserve_slot_for_restore(0)
+        .unwrap();
+    pool.hicache_mut()
+        .unwrap()
+        .register_restored(0xAAAA, cold_slot, false, 50, 0, 0);
+    let hot_slot = pool
+        .hicache_mut()
+        .unwrap()
+        .reserve_slot_for_restore(0)
+        .unwrap();
+    pool.hicache_mut()
+        .unwrap()
+        .register_restored(0xBBBB, hot_slot, false, 50, 9, 0);
+
+    assert_eq!(
+        pool.hicache().unwrap().hot_hashes(2),
+        vec![0xBBBB, 0xAAAA],
+        "restored freq_estimate must rank the hot entry first at equal recency"
+    );
+    assert_eq!(
+        pool.radix_digest(2),
+        vec![0xBBBB, 0xAAAA],
+        "the router-facing digest must lead with the restored hot entry"
+    );
 }

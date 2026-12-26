@@ -728,7 +728,16 @@ fn restore_all_inner(
             Tier::L2 => {
                 let slot = job_entry.l2_slot.unwrap_or(usize::MAX);
                 if let Some(l2) = scheduler.kv_pool.hicache_mut() {
-                    l2.register_restored(terminal_hash, slot, has_gdn, item.record.last_tick);
+                    // Replay the persisted heat byte + DCP shard onto the entry (index v2) so a
+                    // restored hot entry keeps ranking hot in `hot_entries`/`radix_digest`.
+                    l2.register_restored(
+                        terminal_hash,
+                        slot,
+                        has_gdn,
+                        item.record.last_tick,
+                        item.record.freq_estimate,
+                        item.record.dcp_shard,
+                    );
                 }
             }
         }

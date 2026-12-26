@@ -143,6 +143,8 @@ pub(super) fn snapshot_l2_only(adaptive: AdaptiveCounters, with_gdn: bool) -> Pe
         last_tick: 20,
         hit_count: 3,
         has_gdn: with_gdn,
+        // Non-zero shard: restore tests pin the index v2 `dcp_shard` pass-through end to end.
+        dcp_shard: 1,
     }];
     // A checkpoint mounted on the L2 hash is what makes the save emit the GDN host segment.
     let checkpoints: Vec<CheckpointRecord> = if with_gdn {

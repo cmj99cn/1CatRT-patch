@@ -55,5 +55,8 @@ pub(super) fn sample_index_record(name_hash: u64, last_tick: u64, tier: Tier) ->
         last_tick,
         tier,
         fingerprint: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        // Deterministic non-zero v2 fields so index round-trips pin the appended bytes.
+        freq_estimate: (name_hash & 0xff) as u8,
+        dcp_shard: ((name_hash >> 8) & 3) as u8,
     }
 }

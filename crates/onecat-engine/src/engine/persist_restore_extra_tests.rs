@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use onecat_kv::persist::format::{checksum, entry_file_name, entry_name};
 use onecat_kv::persist::plan::SkipReason;
+use onecat_kv::persist::{Tier, read_index};
 
 use super::super::persist_restore::{
     PersistRestoreJob, RankRestoreSink, execute_persist_restore_workers, run_rank_restore,
@@ -352,5 +353,61 @@ fn timed_out_entry_blocks_release_only_after_the_final_drain() {
 
     let _ = txs[0].send(WorkerCmd::Shutdown);
     let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Index v2 heat/shard replay (task P2): SAVEALL commits `freq_estimate` + `dcp_shard` into
+// index.bin and RESTOREALL replays both onto the live L2 entry.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_replays_l2_freq_estimate_and_dcp_shard_from_index() {
+    let dir = test_persist_dir("restore-freq-shard");
+    // Fixture L2 entry: hit_count 3, dcp_shard 1 (see `snapshot_l2_only`).
+    save_to_dir(&dir, &snapshot_l2_only(AdaptiveCounters::default(), false));
+
+    let index = read_index(&dir).expect("committed index must exist after saveall");
+    let record = index
+        .iter()
+        .find(|record| record.tier == Tier::L2)
+        .expect("fixture has one L2 record");
+    assert_eq!(
+        record.freq_estimate, 3,
+        "SAVEALL must commit the entry's live heat byte"
+    );
+    assert_eq!(
+        record.dcp_shard, 1,
+        "SAVEALL must commit the owning DCP shard"
+    );
+
+    let mut sched = restore_sched();
+    let (txs, rxs, handles, _logs) = spawn_restore_workers(vec![Duration::ZERO, Duration::ZERO]);
+    let report = execute_persist_restore_workers(
+        &mut sched,
+        &txs,
+        &rxs,
+        &restore_request_for(&dir, Duration::from_secs(5)),
+    )
+    .expect("restore with freq/shard replay");
+    shutdown_restore_workers(&txs, handles);
+
+    assert_eq!(report.restored, 1, "skipped: {:?}", report.skipped);
+    let hicache = sched.kv_pool.hicache().expect("hicache enabled");
+    assert!(hicache.contains(HASH_C));
+    assert_eq!(
+        hicache.dcp_shard_of(HASH_C),
+        Some(1),
+        "the saved DCP shard must be passed through onto the restored entry"
+    );
+    let (_, _, hits) = hicache
+        .hot_entries()
+        .into_iter()
+        .find(|(hash, _, _)| *hash == HASH_C)
+        .expect("restored entry is hot-listed");
+    assert_eq!(
+        hits, 3,
+        "the restored entry must carry its saved heat, not cold-start at zero"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

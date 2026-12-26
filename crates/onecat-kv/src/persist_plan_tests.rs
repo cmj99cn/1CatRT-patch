@@ -46,8 +46,9 @@ fn save_manifest_lists_l1_blocks_with_token_chain_and_l2_entries() {
         block_hash: 0x30,
         slot_id: 2,
         last_tick: 9,
-        hit_count: 1,
+        hit_count: 300,
         has_gdn: false,
+        dcp_shard: 2,
     }];
 
     let manifest = build_save_manifest(&paths, &[], &l2, 16, 100, 50);
@@ -62,6 +63,11 @@ fn save_manifest_lists_l1_blocks_with_token_chain_and_l2_entries() {
     assert!(l1.checkpoints.is_empty());
     assert_eq!(l1.token_count, 32);
     assert_eq!(l1.last_tick, 7);
+    assert_eq!(
+        l1.freq_estimate, 0,
+        "L1 heat rides chains.bin, not the index"
+    );
+    assert_eq!(l1.dcp_shard, 0);
 
     let l2_entry = &manifest.entries[1];
     assert_eq!(l2_entry.tier, Tier::L2);
@@ -72,6 +78,11 @@ fn save_manifest_lists_l1_blocks_with_token_chain_and_l2_entries() {
     assert!(l2_entry.checkpoints.is_empty());
     assert_eq!(l2_entry.token_count, 16);
     assert_eq!(l2_entry.last_tick, 9);
+    assert_eq!(
+        l2_entry.freq_estimate, 255,
+        "hit_count must saturate into the u8 freq_estimate"
+    );
+    assert_eq!(l2_entry.dcp_shard, 2);
 
     assert_eq!(manifest.total_tokens, 48);
     assert_eq!(manifest.total_bytes, 300);
@@ -97,6 +108,7 @@ fn save_manifest_mounts_checkpoints_and_keeps_orphans_standalone() {
         last_tick: 6,
         hit_count: 0,
         has_gdn: true,
+        dcp_shard: 0,
     }];
     let shared = sample_checkpoint_record(0x20, 32, 7);
     let orphan = sample_checkpoint_record(0x40, 64, 8);

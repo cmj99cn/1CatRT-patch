@@ -20,6 +20,11 @@ pub struct EntryManifest {
     pub checkpoints: Vec<CheckpointRecord>,
     pub token_count: u64,
     pub last_tick: u64,
+    /// L2 entry heat (hit count saturated to u8) forwarded to `IndexRecord::freq_estimate`;
+    /// 0 for L1 entries (checkpoint heat travels through `chains.bin`).
+    pub freq_estimate: u8,
+    /// Owning DCP shard of the L2 block, forwarded to `IndexRecord::dcp_shard`; 0 for L1.
+    pub dcp_shard: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +108,10 @@ pub fn build_save_manifest(
             checkpoints: Vec::new(),
             token_count: (path.keys.len() as u64).saturating_mul(block_tokens),
             last_tick: path.last_tick,
+            // L1 heat needs no index byte: KV eviction there is orphan-first LRU and the
+            // checkpoint hit counts ride along in `chains.bin` (restore recomputes StateCost).
+            freq_estimate: 0,
+            dcp_shard: 0,
         });
     }
 
@@ -116,6 +125,8 @@ pub fn build_save_manifest(
             checkpoints: Vec::new(),
             token_count: block_tokens,
             last_tick: record.last_tick,
+            freq_estimate: u8::try_from(record.hit_count).unwrap_or(u8::MAX),
+            dcp_shard: record.dcp_shard,
         });
     }
 
@@ -140,6 +151,8 @@ pub fn build_save_manifest(
                 checkpoints: vec![checkpoint.clone()],
                 token_count: u64::try_from(checkpoint.token_count).unwrap_or(u64::MAX),
                 last_tick: checkpoint.last_tick,
+                freq_estimate: 0,
+                dcp_shard: 0,
             });
         }
     }

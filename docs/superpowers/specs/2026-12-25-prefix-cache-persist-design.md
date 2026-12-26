@@ -60,7 +60,9 @@ KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复
 状态段：   state_slot_count × state_bytes_per_slot（纯字节，无内嵌目录；checkpoint 目录只存链侧车 chains.bin，见下）
 尾部：    payload_checksum(u64, FNV-1a 64，覆盖 KV 段+状态段全部字节)
 索引：    entry_count(u32) × { name[20] | token_count(u64) | bytes(u64) | last_tick(u64)
-          | tier(u8) | fingerprint(u128) } + index_checksum(u64)
+          | tier(u8) | fingerprint(u128) | freq_estimate(u8) | dcp_shard(u8) } + index_checksum(u64)
+          （索引版本 2 追加：freq_estimate = L2 条目热度（prefetch 命中数饱和到 255），
+           dcp_shard = 所属 DCP 分片；L1 条目两者恒为 0，其检查点热度走 chains.bin）
 链侧车：  "ONECCHN1" | version(u32) | fingerprint(u128) | entry_count(u32)
           × { terminal_hash(u64) | key_count(u32) | keys(u64×) | checkpoint_count(u32)
               × { block_hash(u64) | token_count(u64) | tier(u8) | is_fork(u8)

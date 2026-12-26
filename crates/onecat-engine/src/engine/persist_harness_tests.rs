@@ -273,6 +273,7 @@ pub(super) fn handcrafted_snapshot() -> PersistSnapshot {
         last_tick: 20,
         hit_count: 3,
         has_gdn: false,
+        dcp_shard: 0,
     }];
     let manifest = build_save_manifest(&paths, &[], &l2, 4, KV_BYTES_PER_BLOCK as u64, 0);
     PersistSnapshot {
@@ -338,6 +339,7 @@ pub(super) fn snapshot_with_second_path() -> PersistSnapshot {
         last_tick: 20,
         hit_count: 0,
         has_gdn: false,
+        dcp_shard: 0,
     }];
     PersistSnapshot {
         manifest: build_save_manifest(&paths, &[], &l2, 4, KV_BYTES_PER_BLOCK as u64, 0),

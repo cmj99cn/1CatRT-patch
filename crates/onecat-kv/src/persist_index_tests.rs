@@ -97,7 +97,7 @@ fn index_rejects_unsupported_version() {
 
     let path = index_path(dir.path());
     let mut bytes = fs::read(&path).unwrap();
-    bytes[8..12].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+    bytes[8..12].copy_from_slice(&(INDEX_VERSION + 1).to_le_bytes());
     fs::write(&path, &bytes).unwrap();
 
     let err = read_index(dir.path()).unwrap_err().to_string();
@@ -105,6 +105,44 @@ fn index_rejects_unsupported_version() {
         err.to_lowercase().contains("version"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn index_rejects_pre_v2_freq_layout() {
+    // The task-P2 bump: a pre-v2 index (version 1, no freq_estimate/dcp_shard bytes) must be
+    // rejected with a version error, never decoded with defaulted fields.
+    let dir = TestDir::new("index-version-v1");
+    write_index(dir.path(), &[sample_index_record(0xd1e1, 2, Tier::L2)]).unwrap();
+
+    let path = index_path(dir.path());
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let err = read_index(dir.path()).unwrap_err().to_string();
+    assert!(
+        err.to_lowercase().contains("version"),
+        "pre-v2 index version must be refused, got: {err}"
+    );
+}
+
+#[test]
+fn index_v2_appends_freq_and_shard_bytes_per_record() {
+    // Byte-level pin of the two appended v2 fields: they sit right after each record's
+    // fingerprint, immediately before the trailing index checksum.
+    let dir = TestDir::new("index-v2-bytes");
+    let mut record = sample_index_record(0x5f5f, 6, Tier::L2);
+    record.freq_estimate = 0xAB;
+    record.dcp_shard = 0x02;
+    write_index(dir.path(), &[record]).unwrap();
+
+    let bytes = fs::read(index_path(dir.path())).unwrap();
+    let tail = bytes.len() - 8 - 2; // before the trailing u64 index checksum
+    assert_eq!(&bytes[tail..tail + 2], &[0xAB, 0x02]);
+
+    let got = read_index(dir.path()).unwrap();
+    assert_eq!(got[0].freq_estimate, 0xAB);
+    assert_eq!(got[0].dcp_shard, 0x02);
 }
 
 #[test]

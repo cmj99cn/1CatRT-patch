@@ -25,6 +25,10 @@ pub use plan::{
 pub const ENTRY_MAGIC: u64 = u64::from_le_bytes(*b"ONECPFX1");
 pub const INDEX_MAGIC: u64 = u64::from_le_bytes(*b"ONECIDX1");
 pub const FORMAT_VERSION: u32 = 1;
+/// `index.bin` format version (task P2): v2 appends `freq_estimate(u8) | dcp_shard(u8)` per
+/// record. Entry files keep `FORMAT_VERSION` (their byte layout is unchanged); old archives are
+/// rejected by the build fingerprint anyway, so there is zero compatibility shim.
+pub const INDEX_VERSION: u32 = 2;
 pub const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PER_ENTRY_RESTORE_LIMIT: Duration = Duration::from_secs(5);
 pub const STAGING_BYTES_PER_RANK: usize = 256 * 1024 * 1024;

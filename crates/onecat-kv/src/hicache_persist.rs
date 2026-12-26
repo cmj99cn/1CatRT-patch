@@ -12,8 +12,12 @@ pub struct L2EntryRecord {
     pub block_hash: u64,
     pub slot_id: usize,
     pub last_tick: u64,
+    /// Prefetch hit count: the per-entry heat counter of this L2 entry (the frequency source
+    /// persisted into `index.bin` as `freq_estimate` and replayed by `register_restored`).
     pub hit_count: u64,
     pub has_gdn: bool,
+    /// DCP shard owning this block (`0` when the pool runs with `dcp_size == 1`).
+    pub dcp_shard: u8,
 }
 
 impl L2HostHiCache {
@@ -37,6 +41,7 @@ impl L2HostHiCache {
                 last_tick: entry.last_tick,
                 hit_count: entry.hit_count,
                 has_gdn: entry.has_gdn(),
+                dcp_shard: entry.dcp_shard,
             })
             .collect();
         records.sort_unstable_by_key(|record| record.block_hash);
@@ -62,7 +67,13 @@ impl L2HostHiCache {
 
     /// Registers a restored host-slab slot as the L2 entry for `block_hash` using metadata-only
     /// bookkeeping: no LRU queue churn beyond ordering by `last_tick`, and no DMA ops.
-    /// Duplicate `block_hash` registration is idempotent and keeps the existing entry.
+    /// Duplicate `block_hash` registration is idempotent and keeps the existing entry, replaying
+    /// `freq_estimate` as a max write onto its live hit counter.
+    ///
+    /// `freq_estimate` is the persisted per-entry heat (index v2 `freq_estimate` byte) and
+    /// `dcp_shard` the owning DCP shard, both passed through onto the entry so a restored hot
+    /// entry keeps ranking hot in `hot_entries`/`radix_digest` (router affinity) instead of
+    /// restarting at zero like a cold one.
     ///
     /// Handoff contract: `has_gdn=true` only registers metadata; the caller (engine restore
     /// orchestration) must fill the host GDN buffer keyed by `l2_slot_id`, otherwise the first
@@ -74,10 +85,15 @@ impl L2HostHiCache {
         slot_id: usize,
         has_gdn: bool,
         last_tick: u64,
+        freq_estimate: u8,
+        dcp_shard: u8,
     ) {
         let extra_bytes = self.restore_extra_bytes.remove(&slot_id).unwrap_or(0);
-        if let Some(existing) = self.entries.get(&block_hash) {
-            let existing_slot = existing.slot_id;
+        let duplicate_slot = self.entries.get_mut(&block_hash).map(|existing| {
+            existing.hit_count = existing.hit_count.max(u64::from(freq_estimate));
+            existing.slot_id
+        });
+        if let Some(existing_slot) = duplicate_slot {
             if slot_id != existing_slot {
                 self.release_unregistered_slot(slot_id);
             }
@@ -105,9 +121,10 @@ impl L2HostHiCache {
             block_hash,
             L2BlockEntry {
                 slot_id,
-                // Restored entries carry no L1-block provenance; shard 0 matches the persist
-                // format (rank-agnostic). DCP>1 restore semantics is a P3 review item.
-                dcp_shard: 0,
+                // The index (v2) carries the saved shard through verbatim; restoring it keeps
+                // `dcp_shard_of` honest for prefetch's DCP block placement. DCP>1 cross-restart
+                // semantics re-check remains a P3 review item.
+                dcp_shard,
                 kv_bytes: self.bytes_per_block,
                 gdn_snapshot_slot: None,
                 gdn_payload: None,
@@ -115,7 +132,7 @@ impl L2HostHiCache {
                 restored_extra_bytes: extra_bytes,
                 generation: gen_id,
                 last_tick,
-                hit_count: 0,
+                hit_count: u64::from(freq_estimate),
                 in_flight_pins: 0,
             },
         );

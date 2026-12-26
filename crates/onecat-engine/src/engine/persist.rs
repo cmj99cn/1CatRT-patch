@@ -107,6 +107,10 @@ pub(super) struct PersistEntryJob {
     pub(super) gdn_gpu_slots: Vec<i32>,
     /// L2 slots whose host GDN buffer backs this entry's mounted checkpoints (L2 tier).
     pub(super) gdn_l2_slots: Vec<usize>,
+    /// L2 entry heat byte forwarded verbatim into `index.bin` (0 for L1 entries).
+    pub(super) freq_estimate: u8,
+    /// Owning DCP shard forwarded verbatim into `index.bin` (0 for L1 entries).
+    pub(super) dcp_shard: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +201,8 @@ fn entry_job(
         l2_slots,
         gdn_gpu_slots,
         gdn_l2_slots,
+        freq_estimate: entry.freq_estimate,
+        dcp_shard: entry.dcp_shard,
     })
 }
 
@@ -577,6 +583,8 @@ fn commit_index(
             last_tick: entry.last_tick,
             tier: entry.tier,
             fingerprint: job.fingerprint,
+            freq_estimate: entry.freq_estimate,
+            dcp_shard: entry.dcp_shard,
         });
     }
     write_index(dir, &records)
