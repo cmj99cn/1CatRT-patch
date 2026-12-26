@@ -140,6 +140,8 @@ KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复
   warm-hit 基线逐字节一致）；`恢复 == 冷跑` 降为观测指标——v2.1.0 运行时 mid-entry 命中 + 尾带重放与冷跑
   全量 prefill 非位结合（GDN 分块扫描舍入），判别矩阵实测 `restored==warm:1 / warm==cold:0`
   （`tools/v2/prefix_cache_persist_bug2_discriminate.sh` exit 41，`/home/cmj/gpu_bug2_chain.log`）。
+  硬断言条件于**命中边界相同**（warm 基线与恢复后 `cached_tokens` 相等）；边界漂移（终态存档含全部
+  问题的更深前缀、基线采于中途 → 恢复命中更深）属预期观测，计入 `boundary_drift` 观测行不 FAIL。
 
 ## 8. 失败处理（只有一条原则：任何异常都只是"这一条没读出来"）
 

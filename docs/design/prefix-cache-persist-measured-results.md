@@ -29,6 +29,11 @@
 > 舍入），判别实验 exit 41（矩阵 `restored==warm:1 / warm==cold:0`，
 > `tools/v2/prefix_cache_persist_bug2_discriminate.sh`，`/home/cmj/gpu_bug2_chain.log`）。
 > 上方 2026-12-25 数字产生于旧断言口径，保留作历史记录。
+>
+> **2026-12-26 边界条件化（bench 实跑 `prefix-cache-persist-bench-20261226-193601`）**：warm 基线硬断言
+> 条件于相同 `cached_tokens`——终态存档包含全部 6 问生成的更深前缀，S3w 基线采于中途，恢复命中可能
+> 更深（如 q2：warm 17904 vs restored 17920）；边界不同则尾带/pass 形状不同，按已定因机制本就允许
+> 不等，属预期观测（`boundary_drift: N/6` 行），非存盘失真。相同边界下仍为最强硬门。
 
 ## 2. 实测数字（2026-12-25，`prefix-cache-persist-e2e-20261225-231720`）
 
