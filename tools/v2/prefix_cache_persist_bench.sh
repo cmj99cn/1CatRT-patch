@@ -6,7 +6,9 @@
 #   S1 prefill tok/s — 3 context tiers (~4k/~16k/~48k tokens, token counts read back from measured
 #      usage), max_tokens=1, 2 runs per tier, round 2 is the headline; every prompt carries a
 #      unique first-line marker so BOTH runs miss the radix cache (round 1 only excludes one-shot
-#      effects). | S2 decode tok/s — 3 generation tasks, max_tokens=512. | S3 prefix-cache hit
+#      effects). | S2 decode tok/s — 3 generation tasks, max_tokens=2048 (reasoning-model-sized
+#      budget: 512 got fully eaten by the reasoning channel, leaving content empty). |
+#      S3 prefix-cache hit
 #      rate — one canonical ~16k context + 6 small questions, hit = Σcached_tokens/Σprompt_tokens
 #      from usage.prompt_tokens_details, plus warm TTFT vs S1 cold TTFT. | S4 persist loop —
 #      kill -TERM -> restart same flags -> replay the 6 questions WITHOUT new context: assert
@@ -16,10 +18,14 @@
 # All requests: temperature=0, stream=true, stream_options.include_usage=true. TTFT = wall-clock
 # arrival of the first SSE `data:` chunk (response headers do not count). outputs/*.txt are
 # rustfmt-checked (edition 2024, exit code only; bracket/quote-balance fallback via python3 when
-# rustfmt is absent) and kept for human review. Artifacts land in
+# rustfmt is absent) on fenced code from the content channel, falling back to the reasoning
+# channel (flagged per file + in channel stats); outputs with no code anywhere are counted as
+# no-code, never silently dropped. Artifacts land in
 # tools/v2/results/prefix-cache-persist-bench-<stamp>/ (untracked).
 #
-# Execution status: NOT RUN YET. Run exactly, on the V100 host, cards idle:
+# Execution status: first full run 2026-12-26 PASS on S1-S4 (metrics in the sdd report); S2 is
+# being re-run after the 512->2048 budget fix (512 was fully eaten by the reasoning channel).
+# Run exactly, on the V100 host, cards idle:
 #   bash tools/v2/prefix_cache_persist_bench.sh
 # Exit 0 = every S4 assertion passed. Owner port rule: NEVER 9000-9003; default 9011, ss pre-check.
 set -euo pipefail
@@ -185,13 +191,13 @@ done
 echo "S1 口径: 每档取第 2 次冷跑（prompt 首行唯一 marker，两次均绕开 radix 缓存；第 1 次仅排除一次性效应）" |
   tee -a "$summary"
 
-echo "=== S2 decode: 3 coding tasks (max_tokens=512) ==="
+echo "=== S2 decode: 3 coding tasks (max_tokens=2048, reasoning-sized budget) ==="
 # shellcheck disable=SC2016  # Rust format braces in prompt text must NOT be expanded by bash
 s2p1='在 1CatRT 的 crates/onecat-kv/src/persist/format.rs 语境下（该模块用 format!("{terminal_hash:016x}.r{rank}.bin") 生成 entry 文件名），编写一个 Rust 函数：
 `pub fn parse_entry_file_name(name: &str) -> Option<(u64, u32)>`，解析 `<16位小写hex>.r<rank>.bin`，返回 (terminal_hash, rank)，非法名字返回 None。
-要求：完整 rustdoc（含 # Examples 段），并附至少两个 #[test] 单元测试。只输出一个 rust 代码块。'
+要求：完整 rustdoc（含 # Examples 段），并附至少两个 #[test] 单元测试。先简短思考，最终答案必须包含恰好一个 ```rust 代码围栏块。'
 # shellcheck disable=SC2016  # literal backticks/braces in prompt text are intentional
-s2p2='给下面这个 1CatRT 真实函数（crates/onecat-kv/src/persist/format.rs）补充完整的单元测试，放在 `#[cfg(test)] mod tests` 里，至少覆盖空输入、已知 FNV-1a 测试向量、长输入三类。只输出一个 rust 代码块。
+s2p2='给下面这个 1CatRT 真实函数（crates/onecat-kv/src/persist/format.rs）补充完整的单元测试，放在 `#[cfg(test)] mod tests` 里，至少覆盖空输入、已知 FNV-1a 测试向量、长输入三类。先简短思考，最终答案必须包含恰好一个 ```rust 代码围栏块（指你的回答，不含下面贴出的源码）。
 ```rust
 /// Self-implemented FNV-1a 64 checksum (no external crc dependency).
 pub fn checksum(bytes: &[u8]) -> u64 {
@@ -203,7 +209,7 @@ pub fn checksum(bytes: &[u8]) -> u64 {
     hash
 }
 ```'
-s2p3='1CatRT 线上回归：升级后所有旧 writer 写入的 persist entry 文件都因 header_crc 校验失败被拒，文件本身完好。writer 侧对 magic 之后的完整 89 字节 header body（文件偏移 8..97）计算 FNV-1a。下面这段代码有且仅有一个下标 off-by-one bug，请找出并输出修复后的完整函数（只输出一个 rust 代码块，assume ENTRY_MAGIC/checksum 已在同模块定义）。
+s2p3='1CatRT 线上回归：升级后所有旧 writer 写入的 persist entry 文件都因 header_crc 校验失败被拒，文件本身完好。writer 侧对 magic 之后的完整 89 字节 header body（文件偏移 8..97）计算 FNV-1a。下面这段代码有且仅有一个下标 off-by-one bug，请找出并输出修复后的完整函数（先简短思考，最终答案必须包含恰好一个 ```rust 代码围栏块；assume ENTRY_MAGIC/checksum 已在同模块定义）。
 ```rust
 const HEADER_BODY_LEN: usize = 89;
 const HEADER_LEN: usize = HEADER_BODY_LEN + 8;
@@ -227,10 +233,10 @@ s2prompts=("$s2p1" "$s2p2" "$s2p3")
 S2_DECODE=()
 for task in 1 2 3; do
   printf '%s' "${s2prompts[task - 1]}" >"$run_dir/prompts/s2.task$task.txt"
-  make_body "$run_dir/bodies/s2.task$task.json" "$run_dir/prompts/s2.task$task.txt" "" 512
+  make_body "$run_dir/bodies/s2.task$task.json" "$run_dir/prompts/s2.task$task.txt" "" 2048
   stream_request "$run_dir/bodies/s2.task$task.json" "$run_dir/raw/s2.task$task.sse" \
     "$run_dir/outputs/s2.task$task.txt" "$run_dir/outputs/s2.task$task.reasoning.txt"
-  record_row s2_decode "task$task" 512
+  record_row s2_decode "task$task" 2048
   S2_DECODE[$task]=$R_DTPS
 done
 
@@ -287,13 +293,31 @@ echo "S4: restored>=1 + first-question cached>0 + 6/6 byte-identical replay OK" 
 if command -v rustfmt >/dev/null; then QC_MODE=rustfmt-2024; else QC_MODE=balance-fallback; fi
 QC_M=0
 QC_N=0
-for f in "$run_dir"/outputs/*.txt; do
+QC_CONTENT=0
+QC_FALLBACK=0
+QC_NOCODE=0
+# Scan generation-task outputs only: s1 rows are max_tokens=1 prefill probes, counting their
+# no-code would dilute the real quality signal.
+for f in "$run_dir"/outputs/s2.task*.txt "$run_dir"/outputs/s3.q*.txt "$run_dir"/outputs/s4.q*.txt; do
   case "$f" in *.reasoning.txt) continue ;; esac
-  verdict=$(quality_check "$f")
-  if [[ "$verdict" == nofence ]]; then continue; fi
+  res=$(quality_file "$f")
+  channel=${res%% *}
+  verdict=${res#* }
+  if [[ "$channel" == nocode ]]; then
+    QC_NOCODE=$((QC_NOCODE + 1))
+    echo "syntax: ${f#"$run_dir"/} => no-code (no complete fence in content or reasoning)" >>"$summary"
+    continue
+  fi
   QC_M=$((QC_M + 1))
+  tag=content
+  if [[ "$channel" == content ]]; then
+    QC_CONTENT=$((QC_CONTENT + 1))
+  else
+    QC_FALLBACK=$((QC_FALLBACK + 1))
+    tag="fallback(reasoning)"
+  fi
   if [[ "$verdict" == ok ]]; then QC_N=$((QC_N + 1)); fi
-  echo "syntax: ${f#"$run_dir"/} => $verdict" >>"$summary"
+  echo "syntax: ${f#"$run_dir"/} => $verdict quality_channel=$tag" >>"$summary"
 done
 
 echo "=== summary ==="
@@ -308,7 +332,8 @@ echo "=== summary ==="
     'BEGIN { printf "warm-vs-cold t2 TTFT speedup: %.1fx\n", c / w }'
   echo "cache_hit_rate (S3, Σcached/Σprompt): ${S3_HIT_RATE}%  cached=$S3_CACHED prompt=$S3_PROMPT"
   echo "S4 restore: restored=$restored first_q_cached=yes replay_byte_identical=6/6"
-  echo "syntax_ok: $QC_N/$QC_M fenced outputs pass ($QC_MODE)"
+  echo "syntax_ok: $QC_N/$QC_M (channel stats: content=$QC_CONTENT fallback=$QC_FALLBACK no-code=$QC_NOCODE) gate=$QC_MODE"
+  echo "S2 decode 口径: completion_tokens 覆盖 reasoning+content 双通道 token（同速解码），预算 max_tokens=2048。"
   echo "口径: TTFT=首个 SSE data 块到达时刻; prefill=prompt_tokens/TTFT 取每档第 2 次冷跑(marker 保证冷); decode=(completion-1)/(总耗时-TTFT); token 数全部取 usage 实测。"
 } | tee -a "$summary"
 echo "PASS: S1-S4 complete. Artifacts: $run_dir"

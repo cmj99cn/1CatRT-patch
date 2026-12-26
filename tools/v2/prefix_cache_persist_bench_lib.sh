@@ -91,17 +91,20 @@ make_body() {
       max_tokens: $t, stream: true, stream_options: {include_usage: true}}' >"$1"
 }
 
-# quality_check $1=file -> echoes nofence|ok|bad. rustfmt (edition 2024, exit code only) when
+# fenced_blocks $1=file -> stdout the concatenated ``` fenced blocks (empty when the file has
+# no complete fence).
+fenced_blocks() {
+  awk '/^```/{inb = !inb; next} inb' "$1"
+}
+
+# syntax_verdict $1=extracted-code-file -> ok|bad. rustfmt (edition 2024, exit code only) when
 # available; else python3 bracket/quote-balance fallback (weaker, flagged via QC_MODE note).
-quality_check() {
-  local f=$1 tmp
-  tmp=$(mktemp --suffix=.rs)
-  awk '/^```/{inb = !inb; next} inb' "$f" >"$tmp"
-  if [[ ! -s "$tmp" ]]; then rm -f "$tmp"; echo nofence; return; fi
+syntax_verdict() {
+  local f=$1
   if [[ "$QC_MODE" == rustfmt-2024 ]]; then
-    if rustfmt --edition 2024 --emit stdout "$tmp" >/dev/null 2>&1; then echo ok; else echo bad; fi
+    if rustfmt --edition 2024 --emit stdout "$f" >/dev/null 2>&1; then echo ok; else echo bad; fi
   else
-    if python3 - "$tmp" <<'PY'
+    if python3 - "$f" <<'PY'
 import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 out, i, n = [], 0, len(src)
@@ -124,5 +127,21 @@ sys.exit(0 if all(clean.count(a) == clean.count(b) for a, b in
 PY
     then echo ok; else echo bad; fi
   fi
+}
+
+# quality_file $1=content_output_file (sibling reasoning = ${1%.txt}.reasoning.txt)
+# -> echoes "<channel> <verdict>": content wins when it holds a complete fence; otherwise fall
+# back to the reasoning channel; "nocode -" when NEITHER channel has fences — a real zero-code
+# signal (e.g. reasoning ate the whole budget), never silently folded into a 0/0 denominator.
+quality_file() {
+  local c=$1 tmp
+  tmp=$(mktemp --suffix=.rs)
+  fenced_blocks "$c" >"$tmp"
+  if [[ -s "$tmp" ]]; then echo "content $(syntax_verdict "$tmp")"; rm -f "$tmp"; return; fi
+  if [[ -f "${c%.txt}.reasoning.txt" ]]; then
+    fenced_blocks "${c%.txt}.reasoning.txt" >"$tmp"
+    if [[ -s "$tmp" ]]; then echo "fallback $(syntax_verdict "$tmp")"; rm -f "$tmp"; return; fi
+  fi
   rm -f "$tmp"
+  echo "nocode -"
 }
