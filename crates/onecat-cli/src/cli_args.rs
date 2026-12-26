@@ -184,6 +184,9 @@ pub(crate) struct PersistCliArgs {
     pub(crate) prefix_cache_persist_restore_limit_secs: u64,
 }
 
+/// `Serve` carries the full serving CLI surface and is parsed once at startup; adding the
+/// repeatable `--model-alias` Vec<String> tips clippy's variant-size ratio without runtime cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
     /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
@@ -493,6 +496,9 @@ pub(crate) enum Commands {
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]
         served_name: Option<String>,
+        /// Additional model IDs accepted by /v1/* endpoints (repeatable; e.g. --model-alias local-model).
+        #[arg(long = "model-alias")]
+        model_aliases: Vec<String>,
         /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
         #[arg(long)]
         tp: Option<usize>,

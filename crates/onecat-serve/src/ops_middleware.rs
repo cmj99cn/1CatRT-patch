@@ -69,6 +69,8 @@ pub struct ServeOpsConfig {
     pub pd_prefill_peers: Vec<String>,
     /// Minimum prompt length (in tokens) to offload to remote Prefill in Decode mode (`0` = all).
     pub pd_min_prompt_tokens: usize,
+    /// Additional model IDs accepted by `/v1/*` endpoints alongside `served_name`.
+    pub model_aliases: Vec<String>,
 }
 
 impl Default for ServeOpsConfig {
@@ -88,6 +90,7 @@ impl Default for ServeOpsConfig {
             media_policy: MediaSecurityPolicy::default(),
             pd_prefill_peers: Vec::new(),
             pd_min_prompt_tokens: 0,
+            model_aliases: Vec::new(),
         }
     }
 }

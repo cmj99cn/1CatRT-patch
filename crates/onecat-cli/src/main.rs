@@ -413,6 +413,7 @@ async fn main() -> Result<()> {
             mmproj,
             model,
             served_name,
+            model_aliases,
             tp,
             pp,
             pp_stage,
@@ -617,6 +618,7 @@ async fn main() -> Result<()> {
                 media_policy,
                 pd_prefill_peers: pd_prefill,
                 pd_min_prompt_tokens: pd_min_prompt,
+                model_aliases,
                 ..onecat_serve::ServeOpsConfig::default()
             };
             let serve_res =

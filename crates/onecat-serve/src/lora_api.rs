@@ -71,11 +71,21 @@ pub(crate) fn validate_unload_request(
     Ok(name.to_string())
 }
 
+pub(crate) fn is_served_model_or_alias(
+    served_name: &str,
+    aliases: &[String],
+    requested_model: &str,
+) -> bool {
+    requested_model.is_empty()
+        || requested_model == served_name
+        || aliases.iter().any(|alias| alias == requested_model)
+}
+
 pub(crate) fn resolve_requested_lora(
     state: &ServeState,
     requested_model: &str,
 ) -> Result<Option<onecat_engine::engine::LoraAdapter>, Box<Response>> {
-    if requested_model.is_empty() || requested_model == state.served_name {
+    if is_served_model_or_alias(&state.served_name, &state.model_aliases, requested_model) {
         return Ok(None);
     }
     state.engine.resolve_adapter(requested_model).map_err(|e| {
@@ -229,5 +239,30 @@ mod tests {
             map_lora_error("missing adapter_config.json in directory"),
             (StatusCode::BAD_REQUEST, "invalid_request_error")
         );
+    }
+
+    #[test]
+    fn served_alias_accepts_official_name_and_local_model_and_rejects_unknown() {
+        let aliases = vec!["local-model".to_string()];
+        assert!(is_served_model_or_alias(
+            "Qwen4-35B-A3B",
+            &aliases,
+            "Qwen4-35B-A3B"
+        ));
+        assert!(is_served_model_or_alias(
+            "Qwen4-35B-A3B",
+            &aliases,
+            "local-model"
+        ));
+        assert!(!is_served_model_or_alias(
+            "Qwen4-35B-A3B",
+            &aliases,
+            "unknown-model"
+        ));
+        assert!(!is_served_model_or_alias(
+            "Qwen4-35B-A3B",
+            &[],
+            "local-model"
+        ));
     }
 }

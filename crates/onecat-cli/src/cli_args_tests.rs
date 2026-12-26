@@ -684,3 +684,31 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn serve_accepts_official_name_and_repeatable_model_aliases() {
+    let cli = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/models/Qwen4-35B-A3B-NVFP4",
+        "--served-name",
+        "Qwen4-35B-A3B",
+        "--model-alias",
+        "local-model",
+        "--model-alias",
+        "qwen4",
+    ])
+    .unwrap();
+    match cli.command {
+        Commands::Serve {
+            served_name,
+            model_aliases,
+            ..
+        } => {
+            assert_eq!(served_name.as_deref(), Some("Qwen4-35B-A3B"));
+            assert_eq!(model_aliases, vec!["local-model", "qwen4"]);
+        }
+        _ => panic!("expected serve command"),
+    }
+}

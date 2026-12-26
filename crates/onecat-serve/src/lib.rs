@@ -100,6 +100,8 @@ type CachedGrammarFactory = Result<(Arc<ParserFactory>, usize, bool), String>;
 pub struct ServeState {
     pub engine: Arc<OnecatEngine>,
     pub served_name: String,
+    /// Additional model IDs accepted alongside `served_name` (e.g. `local-model`).
+    pub model_aliases: Vec<String>,
     pub chat_renderer: Arc<ChatTemplateRenderer>,
     pub parser_family: ParserFamily,
     pub metrics: Arc<ServeMetrics>,
@@ -130,6 +132,7 @@ impl ServeState {
         served_name: String,
         ops_cfg: ServeOpsConfig,
     ) -> Self {
+        let model_aliases = ops_cfg.model_aliases.clone();
         let model_cfg = engine.model_config();
         let family_str = model_cfg.family.as_str();
         let arch_hint =
@@ -187,6 +190,7 @@ impl ServeState {
         Self {
             engine,
             served_name,
+            model_aliases,
             chat_renderer,
             parser_family,
             metrics,
@@ -572,33 +576,60 @@ async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
     (StatusCode::OK, Json(json!({ "sleeping": sleeping }))).into_response()
 }
 
-async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {
-    let max_model_len = state.engine.plan().max_context;
-    let adapters = state.engine.list_lora_adapters();
-    let input_modalities = if state.engine.has_vision_tower() {
-        vec!["text", "image"]
-    } else {
-        vec!["text"]
-    };
-    let mut data = Vec::with_capacity(1 + adapters.len());
-    data.push(ModelCard {
-        id: state.served_name.clone(),
-        object: "model",
-        created: state.created_unix,
-        owned_by: "1cat-vllm",
-        max_model_len,
-        input_modalities: input_modalities.clone(),
-    });
-    for adapter in adapters {
+/// Builds `/v1/models` cards for the official served name, its aliases, and any LoRA adapters.
+fn served_model_cards(
+    served_name: &str,
+    aliases: &[String],
+    adapter_names: &[String],
+    created_unix: u64,
+    max_model_len: usize,
+    input_modalities: Vec<&'static str>,
+) -> Vec<ModelCard> {
+    let mut data = Vec::with_capacity(1 + aliases.len() + adapter_names.len());
+    for id in std::iter::once(served_name.to_string()).chain(aliases.iter().cloned()) {
         data.push(ModelCard {
-            id: adapter.name,
+            id,
             object: "model",
-            created: state.created_unix,
+            created: created_unix,
+            owned_by: "1cat-vllm",
+            max_model_len,
+            input_modalities: input_modalities.clone(),
+        });
+    }
+    for name in adapter_names {
+        data.push(ModelCard {
+            id: name.clone(),
+            object: "model",
+            created: created_unix,
             owned_by: "1cat-lora",
             max_model_len,
             input_modalities: input_modalities.clone(),
         });
     }
+    data
+}
+
+async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {
+    let max_model_len = state.engine.plan().max_context;
+    let adapters: Vec<String> = state
+        .engine
+        .list_lora_adapters()
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    let input_modalities = if state.engine.has_vision_tower() {
+        vec!["text", "image"]
+    } else {
+        vec!["text"]
+    };
+    let data = served_model_cards(
+        &state.served_name,
+        &state.model_aliases,
+        &adapters,
+        state.created_unix,
+        max_model_len,
+        input_modalities,
+    );
     Json(ModelListResponse {
         object: "list",
         data,
@@ -689,3 +720,6 @@ mod vision_validation_tests;
 
 #[cfg(test)]
 mod family_priority_tests;
+
+#[cfg(test)]
+mod model_alias_tests;
