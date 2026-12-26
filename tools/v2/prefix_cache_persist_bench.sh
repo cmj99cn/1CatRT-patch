@@ -361,7 +361,7 @@ echo "=== summary ==="
   awk -v c="${S1_TTFT[2]}" -v w="$S3_WARM_TTFT" \
     'BEGIN { printf "warm-vs-cold t2 TTFT speedup: %.1fx\n", c / w }'
   echo "cache_hit_rate (S3, Σcached/Σprompt): ${S3_HIT_RATE}%  cached=$S3_CACHED prompt=$S3_PROMPT"
-  echo "S4 restore: restored=$restored first_q_cached=yes replay_byte_identical=6/6"
+  echo "S4 restore: restored=$restored first_q_cached=yes replay_byte_identical=6/6 (vs live warm baseline)"
   echo "syntax_ok: $QC_N/$QC_M (channel stats: content=$QC_CONTENT fallback=$QC_FALLBACK no-code=$QC_NOCODE) gate=$QC_MODE"
   echo "S2/S2b decode 口径: completion_tokens 覆盖 reasoning+content 双通道 token（同速解码）；S2 预算 8192（思考开），S2b 预算 2048 + enable_thinking=false（对照组：content 通道直接产出代码 + TTFT/decode 变化）。"
   echo "口径: TTFT=首个 SSE data 块到达时刻; prefill=prompt_tokens/TTFT 取每档第 2 次冷跑(marker 保证冷); decode=(completion-1)/(总耗时-TTFT); token 数全部取 usage 实测。"

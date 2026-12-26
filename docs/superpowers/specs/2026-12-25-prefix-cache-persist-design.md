@@ -158,7 +158,9 @@ KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复
   只读目录/写失败时旧文件保留、`.tmp` 清理。
 - **生命周期**：开启时关闭序列含"存盘 → shutdown"；`/v1/sleep` 与 idle 时目录零变化；不开 flag 时零差异。
 - **GPU 端到端（生死线，等显存空出来）**：基线 N 轮续写 → 优雅关闭（断言目录生成）→ 重启（断言首请求前
-  读盘完成）→ 同样 N 轮 → **逐 token 比对 `content` 与 `reasoning`**；断言命中日志与 TTFT 接近热请求；
+  读盘完成）→ 同样 N 轮 → **逐 token 比对 `content` 与 `reasoning`**（基线按 §7 裁决 P4-BUG2：与
+  TERM 前 warm-hit 重放逐字节比对；vs 冷跑仅观测，v2.1.0 mid-entry 命中与冷跑非位结合）；
+  断言命中日志与 TTFT 接近热请求；
   重复 ≥2 轮。附带记录：开/关功能启动时间差、保存耗时与目录体积、int8 相对 fp16 的质量对照。
 
 ## 10. 交付拆解（仓库规范：默认 ≤800 行/文件）
@@ -198,5 +200,5 @@ onecat serve \
 
 1. `onecat plan --tp 2 --kv-codec int8 --max-context 1048576 --json` → 实测本机 KV arena 上限；
    1M 放不下就直接报告物理上限，不假装；
-2. §9 的逐 token 一致性；
+2. §9 的逐 token 一致性（基线口径按 §7 裁决 P4-BUG2：restored vs warm-hit）；
 3. 保存/恢复耗时与目录体积实测，替换文档中所有估算。
