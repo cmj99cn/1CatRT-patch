@@ -119,6 +119,16 @@ fn detect_accel_lib() -> Option<&'static str> {
     None
 }
 
+/// The ordered plugin file candidates `load_backend` would dlopen (same GPU detection and
+/// env-dir priority, ending with the bare dynamic-linker fallback names). Pure path list:
+/// never dlopens. Exposed (via `onecat-ops`) so the prefix-cache persist fingerprint can
+/// hash the SAME library file the loader would pick when no live mapping exists yet
+/// (port P3: fingerprint fallback must follow the loader's candidate order, not the
+/// `onecat-plan` resolver's shorter dir list).
+pub fn backend_library_candidates() -> Vec<PathBuf> {
+    candidate_library_paths()
+}
+
 fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
 

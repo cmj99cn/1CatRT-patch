@@ -431,6 +431,51 @@ mod tests {
     }
 
     #[test]
+    fn persisted_snapshot_restore_keeps_pricing_decisions_identical() {
+        // Port P3 review C: `adaptive.bin` carries the ENTIRE RoundCosts state and
+        // `restore` writes `context_log2` back verbatim (never re-derived through
+        // `Shape::new`), so a post-restart scheduler must make the SAME speculative
+        // width decisions as the pre-restart one for the same shape/candidates —
+        // the save -> restore -> spec-decision chain stays consistent for the
+        // ContinuousScheduler consumers (`priced_width_in` / `start_sync_sample`).
+        let mut costs = RoundCosts::default();
+        let shapes = [
+            Shape::new(1, 1024, false), // context clamps to 4096 -> log2 12
+            Shape::new(8, 16384, false),
+            Shape::new(2, 8192, true),
+        ];
+        let yields = [0., 2.0, 3.0, 4.2, 5.0, 0., 0., 0.];
+        let captured = [4, 2];
+        for shape in shapes {
+            for _ in 0..8 {
+                costs.observe(shape, 4, 0.020);
+                costs.observe(shape, 2, 0.008);
+            }
+        }
+        costs.overrides += 5;
+        let counters = costs.snapshot();
+
+        let mut revived = RoundCosts::default();
+        revived.restore(&counters);
+        for shape in shapes {
+            let before = costs.choose(shape, 4, &captured, &yields);
+            assert_ne!(before, 4, "fixture must produce a real override decision");
+            assert_eq!(
+                revived.choose(shape, 4, &captured, &yields),
+                before,
+                "restored pricing must reproduce the pre-restart width decision"
+            );
+        }
+        assert_eq!(revived.overrides, 5);
+        assert_eq!(revived.samples, costs.samples);
+        assert_eq!(
+            revived.snapshot(),
+            counters,
+            "snapshot/restore must be idempotent"
+        );
+    }
+
+    #[test]
     fn online_observe_rejects_ple_fault_spikes_and_freezes_after_calibration() {
         let shape = Shape::new(1, 1024, false);
         let mut costs = RoundCosts::default();

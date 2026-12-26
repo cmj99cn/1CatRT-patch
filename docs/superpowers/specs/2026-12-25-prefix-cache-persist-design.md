@@ -42,6 +42,7 @@ L1 条目 H2D 到新分配物理块/slot 并 adopt 进 radix 树 + 注册 checkp
 | deep-hash 开关、多个超时/预算 CLI flag | 超时和单条上限写成常量（保存 60s、单条读盘 5s），需要时再提升为 flag |
 | 三类独立指纹与角色化文件清单 | 合成 1 个 `u128`，比较一次 |
 | 兼容既有落盘格式 | 代码库不存在磁盘格式（`save_prefix_states` 只是 GPU 内 D2D 槽位拷贝，`gdn_pool.rs:510`），直接从 v1 起 |
+| L3 NVMe 层（`L3NvmeKvCache` / idle offload） | **L3 是纯运行时状态**：存盘不管、恢复不假设其存在。恢复的 L2 条目不会被立刻 demote 到 L3（demote 只发生在 DP lockstep 调度器的空闲窗口 `plan_idle_offload`，persist 路径所在的 `ContinuousScheduler` 根本不挂 L3），重启后 L3 由运行时自然重新填 |
 
 **保留不砍的两件事**（各约 30 行，砍了会毁掉存档本身）：
 

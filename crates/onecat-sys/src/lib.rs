@@ -65,6 +65,7 @@ pub use ffi::{
     OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
     OnecatVramPoolStats, OnecatWideResDesc,
 };
+pub use loader::backend_library_candidates;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OnecatError {

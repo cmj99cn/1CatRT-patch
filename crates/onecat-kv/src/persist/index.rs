@@ -39,7 +39,9 @@ pub struct IndexRecord {
     /// heat is persisted through `chains.bin` and replayed by `restore_checkpoint`.
     pub freq_estimate: u8,
     /// DCP shard owning the L2 block (0 when `dcp_size == 1`); restore passes it through to
-    /// `register_restored` (cross-restart DCP>1 semantics re-check is a P3 review item).
+    /// `register_restored`. Cross-restart semantics (port P3 review D): the fingerprint binds
+    /// the topology, so a replayed shard always agrees with the live entry; on duplicate
+    /// registration the live shard wins (placement identity, see `register_restored`).
     pub dcp_shard: u8,
 }
 

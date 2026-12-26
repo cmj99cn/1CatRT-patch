@@ -115,13 +115,36 @@ fn mapped_backend_library_path() -> Option<PathBuf> {
 }
 
 /// The backend library file to fingerprint: the live mapping when the plugin is loaded (the
-/// production serve path), else the upstream runtime-plugin resolver (`ONECAT_BACKEND_LIB_DIR`
-/// / `ONECAT_SM70_LIB_DIR` / exe dir). v2.1.0 dropped the link-time `lib1cat_sm70.so` dep, so
-/// GPU-less unit tests and pre-load saves have no mapping; `build_fingerprint` hashes file
-/// BYTES only, so both doors yield the same fingerprint for the same library file.
+/// production serve path), else the SAME candidate order the runtime dlopen plugin loader
+/// uses (`onecat_ops::backend_library_candidates`), filtered to this distribution's
+/// `lib1cat_sm70.so` (port P3: the old `onecat-plan` resolver fallback skipped the
+/// `ONECAT_SM86_LIB_DIR`/`exe/../lib`/dev-build dirs, so a same-named library the loader
+/// would pick first could fingerprint a different file). v2.1.0 dropped the link-time
+/// `lib1cat_sm70.so` dep, so GPU-less unit tests and pre-load saves have no mapping;
+/// `build_fingerprint` hashes file BYTES only, so both doors yield the same fingerprint for
+/// the same library file.
 fn backend_library_path() -> Option<PathBuf> {
     mapped_backend_library_path()
-        .or_else(|| onecat_plan::resolve_backend_library(onecat_plan::ArchBackend::Sm70, &[]))
+        .or_else(|| first_loader_backend_candidate(&onecat_ops::backend_library_candidates()))
+}
+
+/// Pure filter over the loader's candidate list: the first REAL (directory-qualified and
+/// existing) candidate named `lib1cat_sm70.so`; bare dynamic-linker fallback names never
+/// fingerprint a concrete file.
+pub(crate) fn first_loader_backend_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|path| {
+            // A bare name (`Path::new("lib1cat_sm70.so")`) has an empty parent and represents
+            // the ld.so search, not a hashable file identity.
+            path.parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty())
+                && path
+                    .file_name()
+                    .is_some_and(|name| name == BACKEND_LIB_NAME)
+                && path.is_file()
+        })
+        .cloned()
 }
 
 /// Builds the immutable save request: combined weights+config+build fingerprint, the plan's
@@ -182,9 +205,10 @@ fn run_fingerprint(config: &EngineConfig, plan: &SM70ExecutionPlan) -> Result<u1
     let config_fp = config_fingerprint(&fingerprint_config_from_plan(plan));
     let backend_lib = backend_library_path().ok_or_else(|| {
         anyhow!(
-            "cannot locate {BACKEND_LIB_NAME} (no unique /proc/self/maps mapping and no \
-             resolver hit via ONECAT_BACKEND_LIB_DIR/ONECAT_SM70_LIB_DIR/exe-dir): run the \
-             engine with the AOT sm_70 backend plugin installed next to the binary (same build)"
+            "cannot locate {BACKEND_LIB_NAME} (no unique /proc/self/maps mapping and no hit in \
+             the loader candidate list: ONECAT_BACKEND_LIB/ONECAT_BACKEND_LIB_DIR/\
+             ONECAT_SM70_LIB_DIR/ONECAT_SM86_LIB_DIR/exe-dir): run the engine with the AOT \
+             sm_70 backend plugin installed next to the binary (same build)"
         )
     })?;
     let exe = std::env::current_exe()

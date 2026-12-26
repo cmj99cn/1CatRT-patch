@@ -130,8 +130,10 @@ impl L2HostHiCache {
             L2BlockEntry {
                 slot_id,
                 // The index (v2) carries the saved shard through verbatim; restoring it keeps
-                // `dcp_shard_of` honest for prefetch's DCP block placement. DCP>1 cross-restart
-                // semantics re-check remains a P3 review item.
+                // `dcp_shard_of` honest for prefetch's DCP block placement. On duplicate
+                // registration the LIVE shard wins (port P3 review D): `dcp_shard` is a
+                // placement identity under the archive fingerprint (same content hash ⇒ same
+                // owning shard), unlike `freq_estimate` heat which merges by max.
                 dcp_shard,
                 kv_bytes: self.bytes_per_block,
                 gdn_snapshot_slot: None,

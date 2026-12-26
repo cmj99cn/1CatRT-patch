@@ -256,6 +256,58 @@ fn adaptive_roundtrip_missing_and_corrupt() {
 }
 
 #[test]
+fn fingerprint_fallback_follows_the_loader_candidate_order() {
+    // Port P3 (P1 minor #3): the fingerprint fallback must hash the SAME library file the
+    // runtime dlopen plugin loader would pick — the loader's full candidate order filtered
+    // to `lib1cat_sm70.so` — not the shorter `onecat-plan` resolver dir list. The recorded
+    // edge: no live mapping + an sm70 library hiding in the SM86 env dir.
+    use crate::engine::persist_fingerprint::first_loader_backend_candidate;
+    let dir = test_persist_dir("fp-loader-candidates");
+    let sm86_dir = dir.join("sm86");
+    let sm70_dir = dir.join("sm70");
+    fs::create_dir_all(&sm86_dir).unwrap();
+    fs::create_dir_all(&sm70_dir).unwrap();
+    let decoy = sm86_dir.join("lib1cat_sm70.so");
+    fs::write(&decoy, b"decoy").unwrap();
+    let real = sm70_dir.join("lib1cat_sm70.so");
+    fs::write(&real, b"real").unwrap();
+    let sm86_lib = sm86_dir.join("lib1cat_sm86.so");
+    fs::write(&sm86_lib, b"sm86").unwrap();
+
+    // Loader-order candidate list (sm86-first variant): the decoy precedes the sm70 dir.
+    let candidates = vec![sm86_lib.clone(), decoy.clone(), real.clone()];
+    assert_eq!(
+        first_loader_backend_candidate(&candidates).as_deref(),
+        Some(decoy.as_path()),
+        "the first real sm70 candidate in loader order wins, even inside the SM86 dir"
+    );
+
+    // Bare dynamic-linker fallback names never identify a hashable file, and only the
+    // sm70 name matches.
+    assert_eq!(
+        first_loader_backend_candidate(&[std::path::PathBuf::from("lib1cat_sm70.so")]),
+        None,
+        "a bare ld.so fallback name must not fingerprint a file"
+    );
+    assert_eq!(
+        first_loader_backend_candidate(&[sm86_lib, sm70_dir.join("missing.so")]),
+        None,
+        "foreign names and missing files are skipped"
+    );
+
+    // The exported loader list always carries the bare sm70 fallback last, so the
+    // fingerprint door and the loader door share one candidate source.
+    let loader_candidates = onecat_ops::backend_library_candidates();
+    assert!(
+        loader_candidates
+            .iter()
+            .any(|c| c == std::path::Path::new("lib1cat_sm70.so")),
+        "loader candidates must include the bare sm70 linker fallback"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn fingerprint_config_is_populated_from_plan_not_raw_flags() {
     // DeepSeek-V4.1 has no host KV offload path: the plan downgrades the requested 8 GiB
     // HiCache budget to 0. The fingerprint must bind the EFFECTIVE plan value, not raw flags.

@@ -615,6 +615,30 @@ fn restored_gdn_lockstep_keeps_every_counted_entry_backed_by_a_host_buffer() {
 }
 
 #[test]
+fn duplicate_restore_registration_keeps_the_live_dcp_shard() {
+    // Port P3 review D: `freq_estimate` is monotone heat, so the duplicate path max-writes
+    // it; `dcp_shard` is a placement IDENTITY (same content hash under the same fingerprint
+    // ⇒ same owning shard), so the live registration wins deterministically — a differing
+    // replayed shard signals archive corruption and must never silently re-shard a live
+    // entry whose bytes the engine already placed elsewhere.
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(4 * bpb, bpb);
+    let slot = l2.reserve_slot_for_restore(0).unwrap();
+    l2.register_restored(0xD1, slot, false, 10, 3, 1);
+    let dup_slot = l2.reserve_slot_for_restore(0).unwrap();
+    l2.register_restored(0xD1, dup_slot, false, 99, 1, 2);
+
+    let snapshot = l2.snapshot_l2();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].dcp_shard, 1,
+        "the live (first) dcp_shard must win on duplicate registration"
+    );
+    assert_eq!(snapshot[0].hit_count, 3, "heat still merges by max");
+    assert_eq!(l2.dcp_shard_of(0xD1), Some(1));
+}
+
+#[test]
 fn restored_freq_ranks_hot_above_cold_in_digest() {
     let bpb = 512usize;
     let mut pool = PagedKvPool::new(4, 4, true);
