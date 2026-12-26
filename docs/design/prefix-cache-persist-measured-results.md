@@ -66,6 +66,9 @@
 3. **`chains.bin` 与 `index.bin` 之间的崩溃降级语义**：两者非同一原子事务——若进程恰在写完 `chains.bin`、
    尚未提交 `index.bin` 之间被杀，则下次恢复以旧 `index.bin` 为准，表现为**少恢复最近一轮**的降级
    （丢最新一轮条目，其余条目照常恢复，不报错、不阻塞启动）。
+4. **HostStateSlab 已 demote 的 GDN 边界不随存盘**：驻留在 HostStateSlab 中的线性注意力
+   边界需要模型侧新导出接口才能持久化；元数据自洽（按 KV-only 存），属缓存质量级限制，
+   非正确性缺陷。
 
 ## 4. 未测项（逐条）
 
@@ -77,14 +80,17 @@
    （数百 MB/条）流式保存**的 GPU 实测未覆盖；
 6. `pp>1` 拒绝、sleep/wake 期间零写入仅单测覆盖，未做 GPU 实测；
 7. TTFT 为脚本记录值、非断言项（脚本只记不断言）；重启后 TTFT 更低是观测结果，回归阈值需另立基线；
-8. int8 KV 相对 fp16 的质量对照（需同 prompt 集双 codec 各跑一遍）。
+8. int8 KV 相对 fp16 的质量对照（需同 prompt 集双 codec 各跑一遍）；
+9. **恢复期 replica-group（`kv_replica_group_size>1`）共享 slab 双写路径未做 GPU 实测**：
+   5 份实跑 `plan.json` 全部 `group=1`，`persist_restore_gpu.rs:138` 的同值 memcpy 幂等假设
+   仅在单测面核对；多卡复制组场景随 Multi-DP 复核。
 
 ## 5. 引擎改进项（移植 v2.1.0 期间发现，与存盘功能无关，单独立项）
 
 **行为**：v2.1.0 上 mid-entry 前缀命中 + 尾带重放与冷跑全量预填充**逐字节不等**（贪心 temp=0；
 分叉形态为平票 token 翻盘，语义等价）。v2.0.0 同参数逐位一致（bench S4 三轮 6/6）。
 
-**机制**（详见 `.superpowers/sdd/2026-12-26-port-persist-v2.1/task-p4bug2-rootcause.md`）：
+**机制**（判据链摘要见本节；完整本地调研笔记不随仓库分发）：
 上游 #2129 split-save（4261e97973）使冷跑尾带（≤16 token）融合进大 pass 计算
 （`prefix.rs:1158` 不再在 checkpoint 目标切 pass，`split_save.rs:24-38` 只切递归步），而命中
 重放是独立小 pass；GEMM/attention/MoE 按 batch 形状选 tiling → ULP 级差被贪心放大。

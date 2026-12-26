@@ -16,9 +16,9 @@
 # replay pinned bodies and never feed their own completions forward, so no post round can
 # silently re-baseline the next one.
 #
-# Execution status: v2.0.0 acceptance ran PASS (2 iterations, 2026-12-25); v2.1.0 run 2026-12-26
-# green on save/restore but old cold-baseline identity assertion unsound (Ruling P4-BUG2) —
-# re-baselined to the warm-hit arm, GPU re-run pending. Needs both V100s free.
+# Execution status: v2.0.0 acceptance PASS (2 iterations, 2026-12-25); v2.1.0 port PASS
+# (2026-12-26, 2 iterations x 6 rounds byte-identical to live warm baseline,
+# results/prefix-cache-persist-e2e-20261226-200154). Needs both V100s free.
 # Run exactly, on the V100 host, once `nvidia-smi` shows the cards idle:
 #   bash tools/v2/prefix_cache_persist_e2e.sh
 # Exit 0 = every assertion passed. Artifacts land in tools/v2/results/<stamp>/ (untracked).

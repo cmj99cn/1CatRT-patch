@@ -31,10 +31,10 @@
 # no-code, never silently dropped. Artifacts land in
 # tools/v2/results/prefix-cache-persist-bench-<stamp>/ (untracked).
 #
-# Execution status: first full run 2026-12-26 PASS on S1-S3 (metrics in the sdd report); S2 is
-# being re-run after the 512->2048 budget fix (512 was fully eaten by the reasoning channel).
-# S4 byte-identity re-baselined 2026-12-26 to the S3w live warm-hit arm (Ruling P4-BUG2);
-# owner full re-run pending.
+# Execution status: v2.1.0 port full PASS (2026-12-26, S1-S4 + S2b,
+# results/prefix-cache-persist-bench-20261226-200442). S4 uses the S3w live
+# warm-hit baseline gated on identical cached_tokens (Ruling P4-BUG2);
+# cold-vs-restored and boundary_drift are informational only.
 # Run exactly, on the V100 host, cards idle:
 #   bash tools/v2/prefix_cache_persist_bench.sh
 # Exit 0 = every S4 assertion passed. Owner port rule: NEVER 9000-9003; default 9011, ss pre-check.
