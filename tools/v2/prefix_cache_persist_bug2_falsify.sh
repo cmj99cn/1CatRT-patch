@@ -178,8 +178,11 @@ arm() {
       "$q$(repeat_a "$fine_n")" 64
     stream_request "$run_dir/bodies/$name.json" "$run_dir/raw/$name.c$attempt.sse" \
       "$run_dir/outputs/$name.cold.txt" "$run_dir/outputs/$name.cold.reasoning.txt"
-    if ((R_CACHED != 0)); then
-      die "arm $name attempt $attempt cached=$R_CACHED != 0 — marker failed to keep it cold"
+    # The chat template injects a fixed ~32-token prefix before our unique marker;
+    # that prefix legitimately hits the radix cache on later attempts. Anything above
+    # it would mean the corpus itself was hit (calibration no longer cold).
+    if ((R_CACHED > 32)); then
+      die "arm $name attempt $attempt cached=$R_CACHED > 32 template prefix — corpus was hit, marker failed to keep it cold"
     fi
     cold_prompt=$R_PROMPT
     delta=$((target - R_PROMPT))
