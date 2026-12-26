@@ -136,6 +136,10 @@ KV 段：   block_count × kv_bytes_per_block（与 L2 host slab 同布局，复
 - RNG 不需要存：`derive_seq_seed(base_seed, generated_tokens.len())`（`sampler/mod.rs:46`），每个请求是新序列、step 从 0 起，重启前后天然一致。
 - `AdaptiveSpec` 的 `seq_states` 按 seq_id 存、每请求重置，也不是分歧源；唯一跨重启会漂移的是全局
   `RoundCosts`（`adaptive_spec.rs:44-52`）→ 存进条目，**因此不必冻结 `--no-spec-dynamic`，速度零损失**。
+- **验收断言基线（裁决 P4-BUG2）**：硬不变量为 **恢复 == 活体命中**（与 TERM 前同请求体在活进程重放的
+  warm-hit 基线逐字节一致）；`恢复 == 冷跑` 降为观测指标——v2.1.0 运行时 mid-entry 命中 + 尾带重放与冷跑
+  全量 prefill 非位结合（GDN 分块扫描舍入），判别矩阵实测 `restored==warm:1 / warm==cold:0`
+  （`tools/v2/prefix_cache_persist_bug2_discriminate.sh` exit 41，`/home/cmj/gpu_bug2_chain.log`）。
 
 ## 8. 失败处理（只有一条原则：任何异常都只是"这一条没读出来"）
 

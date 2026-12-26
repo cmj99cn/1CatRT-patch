@@ -129,6 +129,7 @@ wait_ready() { # $1 = serve log; $2 = label
     sleep 2
   done
   echo "$label ready_secs=$ready" | tee -a "$summary"
+  # shellcheck disable=SC2034  # consumed by make_body() in the sourced lib
   if ! served_model=$(curl --noproxy '*' --max-time 3 -fs "$url/v1/models" | jq -r '.data[0].id'); then
     serve_log="$log"
     die "$label: GET /v1/models failed after health went ok"

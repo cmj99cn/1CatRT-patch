@@ -3,10 +3,18 @@
 # GPU end-to-end acceptance for `--prefix-cache-persist` (spec §9 GPU stage, task 12).
 #
 # Lifecycle per iteration (repeated twice): start with the spec §11 deployment flags ->
-# N=6 same-session continuation rounds (content + reasoning archived per round) ->
-# `kill -TERM` -> assert index.bin + entry files -> restart with the same flags -> assert the
-# `persist: restored` / `persist: enabled dir=` summary line BEFORE any traffic -> 6 identical
-# rounds -> per-round `diff` of content AND reasoning must be byte-identical.
+# N=6 same-session continuation rounds (content + reasoning archived per round, request bodies
+# pinned to disk) -> WARM ARM: resend the SAME 6 pinned bodies on the live server as
+# independent completions (no conversation continuation) -> `kill -TERM` -> assert index.bin +
+# entry files -> restart with the same flags -> assert the `persist: restored` /
+# `persist: enabled dir=` summary line BEFORE any traffic -> resend the SAME 6 pinned bodies ->
+# per-round `diff` of content AND reasoning byte-identical against the WARM-ARM baseline
+# (Ruling P4-BUG2: restored==live-hit is the hard invariant; post-vs-pre cold is informational
+# only — v2.1.0 mid-entry hit + tail replay is not bit-associative with cold full prefill, GDN
+# chunked scan; discriminator exit 41 restored==warm:1 warm==cold:0, /home/cmj/gpu_bug2_chain.log).
+# Cascade trap: every round's baseline is ONLY its own pre-TERM warm-arm body — post rounds
+# replay pinned bodies and never feed their own completions forward, so no post round can
+# silently re-baseline the next one.
 #
 # Execution status: NOT RUN YET — needs both V100s free (Strata holds them until deployment).
 # Run exactly, on the V100 host, once `nvidia-smi` shows the cards idle:
@@ -152,35 +160,72 @@ scrape_metrics() { # ttft_sum ttft_count prefix_hits cached_tokens
     END {printf "%.6f %d %d %d\n", s + 0, c + 0, h + 0, t + 0}'
 }
 
-run_rounds() { # $1 = pre|post, $2 = iteration dir
-  local tag=$1 idir=$2
-  local msgs="$idir/$tag.messages.json"
-  local i body resp before after line content reasoning
+run_rounds() { # pre pass only: $1 = iteration dir — conversation replay, bodies pinned
+  local idir=$1
+  local msgs="$idir/pre.messages.json"
+  local i bodyfile resp before after line content reasoning
   jq -n '[{role: "user", content: "请记住这句话：明月出天山，苍茫云海间。"}]' >"$msgs"
   for ((i = 1; i <= rounds; i++)); do
     jq --arg p "第 $i 轮续写：继续上一轮的回答，再补充两到三句。" \
       '. + [{role: "user", content: $p}]' "$msgs" >"$msgs.tmp" && mv "$msgs.tmp" "$msgs"
-    body=$(jq -n --arg sm "$served_model" --slurpfile msgs "$msgs" --argjson t "$max_tokens" \
-      '{model: $sm, messages: $msgs[0], temperature: 0, max_tokens: $t, stream: false}')
+    bodyfile="$idir/pre.round$i.request.json"
+    jq -n --arg sm "$served_model" --slurpfile msgs "$msgs" --argjson t "$max_tokens" \
+      '{model: $sm, messages: $msgs[0], temperature: 0, max_tokens: $t, stream: false}' >"$bodyfile"
     if ! before=$(scrape_metrics); then
-      diag "$idir/serve-$([ "$tag" = pre ] && echo cold || echo warm).log"
+      diag "$idir/serve-cold.log"
+      die "pre round $i: /metrics scrape failed before request"
+    fi
+    resp="$idir/pre.round$i.response.json"
+    if ! curl --noproxy '*' --max-time 900 -fsS -H 'content-type: application/json' \
+      --data-binary "@$bodyfile" "$url/v1/chat/completions" -o "$resp"; then
+      diag "$idir/serve-cold.log"
+      die "pre round $i: HTTP request failed"
+    fi
+    content=$(jq -r '.choices[0].message.content // ""' "$resp")
+    reasoning=$(jq -r '.choices[0].message.reasoning_content // ""' "$resp")
+    printf '%s' "$content" >"$idir/pre.round$i.content.txt"
+    printf '%s' "$reasoning" >"$idir/pre.round$i.reasoning.txt"
+    jq --arg c "$content" --arg r "$reasoning" \
+      '. + [{role: "assistant", content: $c, reasoning_content: $r}]' \
+      "$msgs" >"$msgs.tmp" && mv "$msgs.tmp" "$msgs"
+    if ! after=$(scrape_metrics); then
+      diag "$idir/serve-cold.log"
+      die "pre round $i: /metrics scrape failed after request"
+    fi
+    line=$(awk -v b="$before" -v a="$after" -v tag=pre -v i="$i" 'BEGIN {
+      split(b, x, " "); split(a, y, " "); dn = y[2] - x[2]
+      ttft = (dn > 0) ? sprintf("%.4f", (y[1] - x[1]) / dn) : "n/a"
+      printf "%s round=%d ttft_s=%s prefix_hits+%d cached_tokens+%d\n", tag, i, ttft, y[3] - x[3], y[4] - x[4]
+    }')
+    echo "$line" | tee -a "$summary"
+  done
+}
+
+run_replay_rounds() { # $1 = warm|post, $2 = iteration dir — replays the PINNED pre-pass bodies
+  # as independent completions. Own outputs are never fed forward: each round's baseline is
+  # only its own pinned body (Ruling P4-BUG2 cascade-trap rule).
+  local tag=$1 idir=$2
+  local i bodyfile resp before after line content reasoning
+  local log="serve-$([ "$tag" = warm ] && echo cold || echo warm).log"
+  for ((i = 1; i <= rounds; i++)); do
+    bodyfile="$idir/pre.round$i.request.json"
+    [[ -s "$bodyfile" ]] || die "$tag round $i: pinned request body $bodyfile missing"
+    if ! before=$(scrape_metrics); then
+      diag "$idir/$log"
       die "$tag round $i: /metrics scrape failed before request"
     fi
     resp="$idir/$tag.round$i.response.json"
     if ! curl --noproxy '*' --max-time 900 -fsS -H 'content-type: application/json' \
-      -d "$body" "$url/v1/chat/completions" -o "$resp"; then
-      diag "$idir/serve-$([ "$tag" = pre ] && echo cold || echo warm).log"
+      --data-binary "@$bodyfile" "$url/v1/chat/completions" -o "$resp"; then
+      diag "$idir/$log"
       die "$tag round $i: HTTP request failed"
     fi
     content=$(jq -r '.choices[0].message.content // ""' "$resp")
     reasoning=$(jq -r '.choices[0].message.reasoning_content // ""' "$resp")
     printf '%s' "$content" >"$idir/$tag.round$i.content.txt"
     printf '%s' "$reasoning" >"$idir/$tag.round$i.reasoning.txt"
-    jq --arg c "$content" --arg r "$reasoning" \
-      '. + [{role: "assistant", content: $c, reasoning_content: $r}]' \
-      "$msgs" >"$msgs.tmp" && mv "$msgs.tmp" "$msgs"
     if ! after=$(scrape_metrics); then
-      diag "$idir/serve-$([ "$tag" = pre ] && echo cold || echo warm).log"
+      diag "$idir/$log"
       die "$tag round $i: /metrics scrape failed after request"
     fi
     line=$(awk -v b="$before" -v a="$after" -v tag="$tag" -v i="$i" 'BEGIN {
@@ -223,29 +268,37 @@ for ((iter = 1; iter <= loops; iter++)); do
   echo "=== [iter $iter/$loops] cold start (archive dir wiped for a clean baseline) ==="
   rm -rf -- "$persist_dir"
   start_server "$idir/serve-cold.log" "iter$iter cold"
-  run_rounds pre "$idir"
+  run_rounds "$idir"
+  run_replay_rounds warm "$idir"
   graceful_stop
   assert_archive "$idir" "$idir/serve-cold.log"
 
   echo "=== [iter $iter/$loops] warm restart (same flags) ==="
   start_server "$idir/serve-warm.log" "iter$iter warm"
   assert_restore "$idir" "$idir/serve-warm.log"
-  run_rounds post "$idir"
+  run_replay_rounds post "$idir"
   graceful_stop
 
-  echo "=== [iter $iter/$loops] per-round token-identical diff (content + reasoning) ==="
+  echo "=== [iter $iter/$loops] per-round byte-identity vs live warm baseline (content + reasoning) ==="
+  iter_pre_ident=0
   for ((i = 1; i <= rounds; i++)); do
     for part in content reasoning; do
-      if ! diff "$idir/pre.round$i.$part.txt" "$idir/post.round$i.$part.txt" \
+      if ! diff "$idir/warm.round$i.$part.txt" "$idir/post.round$i.$part.txt" \
         >"$idir/diff.round$i.$part.txt" 2>&1; then
         echo "--- diff.round$i.$part.txt ---" >&2
         cat "$idir/diff.round$i.$part.txt" >&2
-        die "iter$iter round $i $part diverged across restart (must be token-identical)"
+        die "iter$iter round $i $part diverged from the live warm baseline (restored must equal live hit)"
       fi
     done
+    if diff -q "$idir/pre.round$i.content.txt" "$idir/post.round$i.content.txt" >/dev/null 2>&1 &&
+      diff -q "$idir/pre.round$i.reasoning.txt" "$idir/post.round$i.reasoning.txt" >/dev/null 2>&1; then
+      iter_pre_ident=$((iter_pre_ident + 1))
+    fi
   done
-  echo "iter $iter: all $rounds rounds token-identical" | tee -a "$summary"
+  echo "iter $iter: all $rounds rounds byte-identical to live warm baseline" | tee -a "$summary"
+  echo "iter $iter cold_vs_restored: $iter_pre_ident/$rounds identical (informational, mid-entry replay)" |
+    tee -a "$summary"
 done
 
-echo "PASS: $loops iterations x $rounds rounds, archive + restore + token-identical replay OK"
+echo "PASS: $loops iterations x $rounds rounds, archive + restore + byte-identical vs live warm baseline OK"
 echo "Artifacts: $run_dir"

@@ -23,6 +23,13 @@
 5. 同参数重启，断言接流量前日志出现 `persist: restored` / `persist: enabled dir=` 总计行；
 6. 再 6 轮，逐轮 `diff` 重启前后输出——`content` 与 `reasoning` 分别**逐 token 必须完全一致**。
 
+> **2026-12-26 断言重定基线（裁决 P4-BUG2）**：上述第 6 条硬断言改为「重启后 == TERM 前同请求体在活进程
+> 重放的 warm-hit 基线」逐字节一致；原「重启前（冷跑）vs 重启后」对比降为观测指标（summary 报一致数，
+> 不 FAIL）。根因：v2.1.0 运行时 mid-entry 命中 + 尾带重放与冷跑全量 prefill 非位结合（GDN 分块扫描
+> 舍入），判别实验 exit 41（矩阵 `restored==warm:1 / warm==cold:0`，
+> `tools/v2/prefix_cache_persist_bug2_discriminate.sh`，`/home/cmj/gpu_bug2_chain.log`）。
+> 上方 2026-12-25 数字产生于旧断言口径，保留作历史记录。
+
 ## 2. 实测数字（2026-12-25，`prefix-cache-persist-e2e-20261225-231720`）
 
 | 项目 | 数值 | 备注 |

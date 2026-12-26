@@ -10,10 +10,15 @@
 #      3 tasks with enable_thinking=false (per-request thinking-off, max_tokens=2048). |
 #      S3 prefix-cache hit
 #      rate — one canonical ~16k context + 6 small questions, hit = Σcached_tokens/Σprompt_tokens
-#      from usage.prompt_tokens_details, plus warm TTFT vs S1 cold TTFT. | S4 persist loop —
-#      kill -TERM -> restart same flags -> replay the 6 questions WITHOUT new context: assert
-#      'persist: enabled' + restored>=1, first question cached_tokens>0, and all 6 outputs
-#      byte-identical to pre-restart (no coding-quality drift on the restore path).
+#      from usage.prompt_tokens_details, plus warm TTFT vs S1 cold TTFT. | S3w warm arm —
+#      resend the SAME 6 bodies on the live server (mid-entry hits) as the byte-identity
+#      baseline. | S4 persist loop — kill -TERM -> restart same flags -> replay the 6 questions
+#      WITHOUT new context: assert 'persist: enabled' + restored>=1, first question
+#      cached_tokens>0, and all 6 outputs byte-identical to the S3w live warm-hit baseline
+#      (Ruling P4-BUG2: restored==live-hit is the hard invariant; restored==cold is reported
+#      as informational only — v2.1.0 mid-entry hit + tail replay is NOT bit-associative with
+#      cold full prefill, GDN chunked scan; discriminator exit 41 restored==warm:1 warm==cold:0,
+#      /home/cmj/gpu_bug2_chain.log).
 #
 # All requests: temperature=0, stream=true, stream_options.include_usage=true. TTFT = wall-clock
 # arrival of the first SSE `data:` chunk (response headers do not count). outputs/*.txt are
@@ -23,8 +28,10 @@
 # no-code, never silently dropped. Artifacts land in
 # tools/v2/results/prefix-cache-persist-bench-<stamp>/ (untracked).
 #
-# Execution status: first full run 2026-12-26 PASS on S1-S4 (metrics in the sdd report); S2 is
+# Execution status: first full run 2026-12-26 PASS on S1-S3 (metrics in the sdd report); S2 is
 # being re-run after the 512->2048 budget fix (512 was fully eaten by the reasoning channel).
+# S4 byte-identity re-baselined 2026-12-26 to the S3w live warm-hit arm (Ruling P4-BUG2);
+# owner full re-run pending.
 # Run exactly, on the V100 host, cards idle:
 #   bash tools/v2/prefix_cache_persist_bench.sh
 # Exit 0 = every S4 assertion passed. Owner port rule: NEVER 9000-9003; default 9011, ss pre-check.
@@ -265,6 +272,13 @@ done
 S3_HIT_RATE=$(awk -v c="$S3_CACHED" -v p="$S3_PROMPT" 'BEGIN { printf "%.1f", 100 * c / p }')
 S3_WARM_TTFT=$(awk -v s="$S3_WARM_SUM" 'BEGIN { printf "%.4f", s / 5 }')
 
+echo "=== S3w warm arm: resend the 6 identical bodies on the LIVE server (byte-identity baseline) ==="
+for i in 1 2 3 4 5 6; do
+  stream_request "$run_dir/bodies/s3.q$i.json" "$run_dir/raw/s3warm.q$i.sse" \
+    "$run_dir/outputs/s3warm.q$i.txt" "$run_dir/outputs/s3warm.q$i.reasoning.txt"
+  record_row s3warm "q$i" 128
+done
+
 echo "=== S4 persist loop: TERM -> restart -> replay 6 questions (no new context) ==="
 graceful_stop
 grep -q 'persist: saveall wrote' "$run_dir/serve-cold.log" ||
@@ -278,6 +292,7 @@ grep -q 'persist: enabled dir=' "$run_dir/serve-warm.log" ||
 restored=$(grep -c 'persist: restored [0-9a-f]' "$run_dir/serve-warm.log" || true)
 if ((restored < 1)); then die "restored=$restored < 1 in warm log"; fi
 echo "S4 restored_entry_lines=$restored" | tee -a "$summary"
+S4_COLD_IDENT=0
 for i in 1 2 3 4 5 6; do
   stream_request "$run_dir/bodies/s3.q$i.json" "$run_dir/raw/s4.q$i.sse" \
     "$run_dir/outputs/s4.q$i.txt" "$run_dir/outputs/s4.q$i.reasoning.txt"
@@ -286,15 +301,22 @@ for i in 1 2 3 4 5 6; do
     die "S4 first replay question cached_tokens=0 — restored prefix cache missed the 16k context"
   fi
   for part in "" ".reasoning"; do
-    if ! diff "$run_dir/outputs/s3.q$i$part.txt" "$run_dir/outputs/s4.q$i$part.txt" \
+    if ! diff "$run_dir/outputs/s3warm.q$i$part.txt" "$run_dir/outputs/s4.q$i$part.txt" \
       >"$run_dir/diff.s4.q$i$part.txt" 2>&1; then
       cat "$run_dir/diff.s4.q$i$part.txt" >&2
-      die "S4 q$i$part diverged across restart (must be byte-identical)"
+      die "S4 q$i$part diverged from the live warm-hit baseline (restored must equal live hit)"
     fi
   done
+  if diff -q "$run_dir/outputs/s3.q$i.txt" "$run_dir/outputs/s4.q$i.txt" >/dev/null 2>&1 &&
+    diff -q "$run_dir/outputs/s3.q$i.reasoning.txt" "$run_dir/outputs/s4.q$i.reasoning.txt" \
+      >/dev/null 2>&1; then
+    S4_COLD_IDENT=$((S4_COLD_IDENT + 1))
+  fi
 done
 graceful_stop
-echo "S4: restored>=1 + first-question cached>0 + 6/6 byte-identical replay OK" | tee -a "$summary"
+echo "cold_vs_restored: $S4_COLD_IDENT/6 identical (informational, mid-entry replay)" | tee -a "$summary"
+echo "S4: restored>=1 + first-question cached>0 + 6/6 byte-identical vs live warm baseline OK" |
+  tee -a "$summary"
 
 if command -v rustfmt >/dev/null; then QC_MODE=rustfmt-2024; else QC_MODE=balance-fallback; fi
 QC_M=0
