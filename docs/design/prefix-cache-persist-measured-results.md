@@ -73,3 +73,30 @@
 6. `pp>1` 拒绝、sleep/wake 期间零写入仅单测覆盖，未做 GPU 实测；
 7. TTFT 为脚本记录值、非断言项（脚本只记不断言）；重启后 TTFT 更低是观测结果，回归阈值需另立基线；
 8. int8 KV 相对 fp16 的质量对照（需同 prompt 集双 codec 各跑一遍）。
+
+## 5. 引擎改进项（移植 v2.1.0 期间发现，与存盘功能无关，单独立项）
+
+**行为**：v2.1.0 上 mid-entry 前缀命中 + 尾带重放与冷跑全量预填充**逐字节不等**（贪心 temp=0；
+分叉形态为平票 token 翻盘，语义等价）。v2.0.0 同参数逐位一致（bench S4 三轮 6/6）。
+
+**机制**（详见 `.superpowers/sdd/2026-12-26-port-persist-v2.1/task-p4bug2-rootcause.md`）：
+上游 #2129 split-save（4261e97973）使冷跑尾带（≤16 token）融合进大 pass 计算
+（`prefix.rs:1158` 不再在 checkpoint 目标切 pass，`split_save.rs:24-38` 只切递归步），而命中
+重放是独立小 pass；GEMM/attention/MoE 按 batch 形状选 tiling → ULP 级差被贪心放大。
+checkpoint 捕获为原样 fp16 slot memcpy（`gdn_pool.rs:458`），无罪。v2.0.0 无条件在 checkpoint
+切 pass（v2.0.0 `prefix.rs:1081`）故冷热同形。
+
+**质量影响**：数值噪声被贪心放大类（冷/热非复现性），无 checkpoint 过期/KV 错配/未提交
+frontier 等系统性劣化路径；存盘恢复与活体命中路径逐字节一致，跨重启完全可复现。
+
+**修法与代价**（若要逐位复现不变量）：
+1. 条件化 split-save：checkpoint 目标落 pass 中间且尾带 ≤16 token（即会成为命中边界）时恢复
+   切 pass，大尾带保留融合收益——代码小时级（`prefix.rs:1158` 条件 + 可选 flag）+ 半天 GPU
+   基准量化受影响场景；
+2. 应急开关直接禁用 split-save 回退 v2.0.0 语义——近零代码，代价为全部长预填充损失 #2129
+   收益（幅度未量）；
+3. 内核级跨 batch 形状逐位稳定——周级、动热路径、大概率性能回退，不建议。
+
+**建议第一步**：先跑"split-save 开关前后"预填充吞吐对比（半天窗口），量出 #2129 收益幅度再
+选 1 或 2。证伪实验脚本 `tools/v2/prefix_cache_persist_bug2_falsify.sh`（三长度预测矩阵：
+尾带 17 过 / 尾带 16 分叉 / pass 边界对齐过）可先于任何修复验证机制归因。
