@@ -10,17 +10,26 @@ mod lane_boot;
 mod lane_worker;
 mod lora;
 mod pd_api;
+pub mod persist;
+mod persist_fingerprint;
+mod persist_restore;
+mod persist_restore_gpu;
+mod persist_restore_validate;
 mod pp_loop;
 #[cfg(test)]
 mod prefix_state_reuse_tests;
+mod rank_overlap;
 mod rank_worker;
 mod rank_worker_init;
+mod rank_worker_persist;
 pub(crate) mod sampler;
+mod single_node_acks;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
+mod single_node_persist;
 pub(crate) mod teardown_watchdog;
 pub mod telemetry;
 pub(crate) mod types;
@@ -53,6 +62,10 @@ use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::SharedHostKvRegistry;
 use self::pd_api::intersect_captured_spec_ks;
+pub use self::persist::{
+    PersistSaveReport, SpaceProbe, SystemSpaceProbe, read_adaptive, write_adaptive,
+};
+pub use self::persist_restore::PersistRestoreReport;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 use self::teardown_watchdog::{StartingRanks, shutdown_engine};

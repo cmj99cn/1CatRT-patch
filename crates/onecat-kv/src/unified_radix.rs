@@ -15,6 +15,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[path = "unified_radix_persist.rs"]
+mod persist_sidecar;
+
 #[cfg(test)]
 #[path = "unified_radix_tests.rs"]
 mod tests;
@@ -370,6 +373,14 @@ pub struct UnitEvictionStats {
 pub struct EvictedBlocks {
     pub block_ids: Vec<i32>,
     pub hashes: Vec<u64>,
+}
+
+/// A root-to-leaf resident prefix path (compressed edges expanded) captured for persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadixPathRecord {
+    pub keys: Vec<u64>,
+    pub blocks: Vec<i32>,
+    pub last_tick: u64,
 }
 
 #[derive(Debug, Clone)]

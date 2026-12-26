@@ -12,12 +12,12 @@ use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use tracing::{error, info};
+use tracing::error;
 
 use crate::request::TokenLogprobInfo;
 
 use super::host_kv_slab::SharedHostKvRegistry;
-use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
+use super::rank_worker_init::{ActiveRankState, RankCtx, rank_worker_init};
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
 };
@@ -27,6 +27,9 @@ use super::types::{
 
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
+
+#[path = "rank_worker_sleep.rs"]
+mod rank_worker_sleep;
 use rank_worker_aux::{
     execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
@@ -209,37 +212,36 @@ pub(super) fn rank_worker_main(
             }
             WorkerCmd::Sleep => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
-                let before_used = query_used_vram(ctx.sess.device_id());
-                step_io::clear_active_decode_ring();
-                if let Some(st) = active.as_mut() {
-                    let _ = st.overlap.drain_streams(stream);
-                    if let Some(ref hc) = st.hicache_host {
-                        let _ = hc.sync_stream();
-                    }
-                }
-                if let Some(ref p) = main_restricted {
-                    let _ = p.sync();
-                }
-                let _ = ctx.sess.sync();
-                active = None;
-                if ctx.rank == 0 {
-                    ctx.shared_host_kv.clear();
-                }
-                let _ = ctx.sess.sync();
-                ctx.graph_barrier.wait();
-                let remaining_vram_bytes = query_used_vram(ctx.sess.device_id());
-                let freed_vram_bytes = before_used.saturating_sub(remaining_vram_bytes);
-                info!(
-                    rank = ctx.rank,
-                    freed_mb = format_args!("{:.1}", freed_vram_bytes as f64 / (1024.0 * 1024.0)),
-                    remaining_mb =
-                        format_args!("{:.1}", remaining_vram_bytes as f64 / (1024.0 * 1024.0)),
-                    "rank worker entered sleep (GPU weights, KV cache & CUDA graphs released)"
+                let res = rank_worker_sleep::run_sleep_cmd(
+                    &ctx,
+                    &mut active,
+                    &mut main_restricted,
+                    stream,
                 );
-                let res = Ok(WorkerResult::Slept {
-                    freed_vram_bytes,
-                    remaining_vram_bytes,
-                });
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
+            WorkerCmd::PersistSave(job) => {
+                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let res = super::rank_worker_persist::run_persist_save_cmd(
+                    &ctx,
+                    active.as_mut(),
+                    &job,
+                    stream,
+                );
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
+            WorkerCmd::PersistRestore(job) => {
+                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                let res = super::rank_worker_persist::run_persist_restore_cmd(
+                    &ctx,
+                    active.as_mut(),
+                    &job,
+                    stream,
+                );
                 if done_tx.send(res).is_err() {
                     break;
                 }

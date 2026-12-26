@@ -11,6 +11,7 @@ mod doctor;
 mod engram_cmd;
 mod image;
 mod preflight;
+mod serve_persist;
 mod verify_ci;
 mod verify_prefix;
 mod verify_prefix_fixture;
@@ -22,7 +23,7 @@ use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind};
+use onecat_plan::{EngineConfig, KvCodecKind, ListenConfig, PrefixCachePersist};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -41,6 +42,7 @@ use crate::engram_cmd::run_engram;
 use crate::preflight::{
     PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
 };
+use crate::serve_persist::{finish_serve_with_persist, restore_prefix_cache_before_serve};
 use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
@@ -193,6 +195,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            persist: persist_cli,
             no_strict,
             json,
             scheduler,
@@ -217,6 +220,12 @@ async fn main() -> Result<()> {
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
+            let persist = PrefixCachePersist {
+                dir: persist_cli.prefix_cache_persist,
+                save_timeout_secs: persist_cli.prefix_cache_persist_timeout_secs,
+                restore_limit_secs: persist_cli.prefix_cache_persist_restore_limit_secs,
+            };
+            persist.validate(defaults.enable_prefix_cache)?;
             let cfg = EngineConfig {
                 tp_size: resolved_tp,
                 pp_size: pp,
@@ -230,6 +239,7 @@ async fn main() -> Result<()> {
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                 hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
+                persist,
                 ..defaults
             };
             let hw = probe_all_devices()?;
@@ -321,6 +331,7 @@ async fn main() -> Result<()> {
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
+                    persist: PrefixCachePersist::default(),
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
@@ -357,6 +368,7 @@ async fn main() -> Result<()> {
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
+                persist: PrefixCachePersist::default(),
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
@@ -419,6 +431,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            persist: persist_cli,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -466,6 +479,15 @@ async fn main() -> Result<()> {
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
+            let persist = PrefixCachePersist {
+                dir: persist_cli.prefix_cache_persist,
+                save_timeout_secs: persist_cli.prefix_cache_persist_timeout_secs,
+                restore_limit_secs: persist_cli.prefix_cache_persist_restore_limit_secs,
+            };
+            persist.validate(defaults.enable_prefix_cache)?;
+            // Task 11 lifecycle wiring: capture the flag before `persist` moves into the
+            // engine config; the two serve hooks below must be inert when it is off.
+            let persist_enabled = persist.enabled();
             if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
                 let pre_cfg = EngineConfig {
                     tp_size: resolved_tp,
@@ -483,6 +505,7 @@ async fn main() -> Result<()> {
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
+                    persist: persist.clone(),
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
@@ -518,11 +541,14 @@ async fn main() -> Result<()> {
                 enable_cudagraph: !no_cudagraph,
                 // Idle V100 GPUs sit at 135 MHz (P8); only hard-enforce min_sm_clock when explicitly requested.
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                host: host.clone(),
-                port,
+                listen: ListenConfig {
+                    host: host.clone(),
+                    port,
+                },
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
+                persist,
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
@@ -546,10 +572,18 @@ async fn main() -> Result<()> {
                 allowed_local_media_path,
                 allow_private_media_urls,
             );
-            let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
+            let mut engine = Arc::new(OnecatEngine::start_with_scheduler_config(
                 cfg,
                 sched_policy,
             )?);
+            // Prefix-cache persist boot (task 11): restore BEFORE the server accepts any
+            // traffic. Failures only warn — a broken archive degrades to a cold start;
+            // a disabled config skips the call entirely (zero behavior difference).
+            restore_prefix_cache_before_serve(
+                persist_enabled,
+                || engine.persist_restore_all().map(|_| ()),
+                &mut |_| {},
+            );
             for (lora_name, lora_path) in &startup_loras {
                 let info = engine.load_lora_adapter(lora_name, lora_path)?;
                 tracing::info!(
@@ -585,7 +619,24 @@ async fn main() -> Result<()> {
                 pd_min_prompt_tokens: pd_min_prompt,
                 ..onecat_serve::ServeOpsConfig::default()
             };
-            onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
+            let serve_res =
+                onecat_serve::serve_with_ops(Arc::clone(&engine), &host, port, ops_cfg).await;
+            // Graceful exit (task 11): save AFTER the server drained (internally bounded by
+            // `save_timeout_secs`), then shut the engine down. A failed save warns one line
+            // and never changes the shutdown sequence or the exit code. If an Arc clone
+            // outlived the server, `OnecatEngine::drop` still stops it (unchanged fallback).
+            let save_engine = Arc::clone(&engine);
+            finish_serve_with_persist(
+                persist_enabled,
+                move || save_engine.persist_save_all().map(|_| ()),
+                || {
+                    if let Some(engine) = Arc::get_mut(&mut engine) {
+                        engine.shutdown();
+                    }
+                },
+                &mut |_| {},
+            );
+            serve_res
         }
         Commands::Router {
             workers,

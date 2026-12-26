@@ -11,118 +11,24 @@ use anyhow::{Result, bail};
 use onecat_models::StepInput;
 use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
 use onecat_plan::SpecAccelPolicy;
-use tracing::{error, warn};
+use tracing::warn;
 
-use crate::request::{GenerateRequest, TokenLogprobInfo};
-use crate::scheduler::{ContinuousScheduler, ScheduledStep};
+use crate::request::GenerateRequest;
+use crate::scheduler::ContinuousScheduler;
 
 use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
 use super::lane_worker::LaneWorkerPool;
+pub(super) use super::single_node_acks::{
+    PendingAck, Rank0TokenReply, drain_pending_acks, recv_rank0_tokens, requeue_unexecuted_step_ops,
+};
+use super::single_node_persist::{
+    PendingPersist, PendingPersistRestore, drain_persist_pending, drain_persist_restore_pending,
+};
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
     SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
     reject_incoming_fast, take_control_cmd,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PendingAck {
-    StandardTail,
-    MtpRoundTail,
-    MtpSyncAll,
-}
-
-pub(super) fn requeue_unexecuted_step_ops(
-    scheduler: &mut ContinuousScheduler,
-    step: &mut ScheduledStep,
-) -> bool {
-    let mut had_ops = false;
-    if !step.tail_saves.is_empty() {
-        scheduler.requeue_tail_saves(&step.tail_saves);
-        step.tail_saves.clear();
-        had_ops = true;
-    }
-    if !step.released_gdn_slots.is_empty() {
-        scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
-        step.released_gdn_slots.clear();
-        had_ops = true;
-    }
-    if !step.hicache_evict_ops.is_empty() || !step.hicache_prefetch_ops.is_empty() {
-        scheduler.requeue_hicache_ops(&step.hicache_evict_ops, &step.hicache_prefetch_ops);
-        step.hicache_evict_ops.clear();
-        step.hicache_prefetch_ops.clear();
-        had_ops = true;
-    }
-    if !step.state_l2_demote_ops.is_empty() || !step.state_l2_promote_ops.is_empty() {
-        scheduler.requeue_state_l2_ops(&step.state_l2_demote_ops, &step.state_l2_promote_ops);
-        step.state_l2_demote_ops.clear();
-        step.state_l2_promote_ops.clear();
-        had_ops = true;
-    }
-    had_ops
-}
-
-pub(super) type Rank0TokenReply = (Vec<i32>, Option<Vec<Option<TokenLogprobInfo>>>, bool);
-
-pub(super) fn recv_rank0_tokens(
-    rx: &std_mpsc::Receiver<Result<WorkerResult>>,
-) -> Option<Option<Rank0TokenReply>> {
-    match rx.recv() {
-        Ok(Ok(WorkerResult::Tokens {
-            tokens,
-            logprobs,
-            lookahead_launched,
-        })) => Some(Some((tokens, logprobs, lookahead_launched))),
-        Ok(Ok(WorkerResult::Aborted)) => Some(None),
-        Ok(Err(e)) => {
-            error!(rank = 0, error = %e, "rank 0 worker step execution failed");
-            None
-        }
-        _ => {
-            error!(rank = 0, "rank 0 worker channel closed or unexpected");
-            None
-        }
-    }
-}
-
-pub(super) fn drain_pending_acks(
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-    pending_acks: &mut VecDeque<PendingAck>,
-) -> bool {
-    while let Some(ack) = pending_acks.pop_front() {
-        let (skip, label) = match ack {
-            PendingAck::StandardTail => (1, "Standard step"),
-            PendingAck::MtpRoundTail => (1, "MtpRound"),
-            PendingAck::MtpSyncAll => (0, "MtpSync"),
-        };
-        let mut failed = false;
-        for (rank, rx) in worker_done_rxs.iter().enumerate().skip(skip) {
-            let ok = match rx.recv() {
-                Ok(Ok(ref r)) => match ack {
-                    PendingAck::StandardTail => {
-                        matches!(r, WorkerResult::Tokens { .. } | WorkerResult::Aborted)
-                    }
-                    PendingAck::MtpRoundTail => matches!(r, WorkerResult::MtpRound { .. }),
-                    PendingAck::MtpSyncAll => matches!(r, WorkerResult::Synced),
-                },
-                Ok(Err(e)) => {
-                    error!(rank, label, error = %e, "rank worker execution failed");
-                    false
-                }
-                Err(_) => {
-                    error!(rank, label, "rank worker channel closed");
-                    false
-                }
-            };
-            if !ok {
-                failed = true;
-            }
-        }
-        if failed {
-            return false;
-        }
-    }
-    true
-}
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const SLEEPING_ERR: &str = "engine is currently sleeping (GPU weights released)";
@@ -142,11 +48,17 @@ pub(super) struct PendingControls {
     pub(super) sleep: Option<PendingSleep>,
     pub(super) embeds: VecDeque<PendingEmbed>,
     pub(super) adapters: VecDeque<super::lora::ControlAdapterReq>,
+    pub(super) persist: Option<PendingPersist>,
+    pub(super) restore: Option<PendingPersistRestore>,
 }
 
 impl PendingControls {
     pub(super) fn has_pending(&self) -> bool {
-        self.sleep.is_some() || !self.embeds.is_empty() || !self.adapters.is_empty()
+        self.sleep.is_some()
+            || !self.embeds.is_empty()
+            || !self.adapters.is_empty()
+            || self.persist.is_some()
+            || self.restore.is_some()
     }
 }
 
@@ -154,6 +66,12 @@ impl Drop for PendingControls {
     fn drop(&mut self) {
         if let Some((_, tx)) = self.sleep.take() {
             let _ = tx.send(Err(anyhow::anyhow!("engine shut down")));
+        }
+        if let Some((_, reply_tx)) = self.persist.take() {
+            let _ = reply_tx.send(Err(anyhow::anyhow!("engine shut down")));
+        }
+        if let Some((_, reply_tx)) = self.restore.take() {
+            let _ = reply_tx.send(Err(anyhow::anyhow!("engine shut down")));
         }
         for embed in self.embeds.drain(..) {
             let _ = embed
@@ -214,6 +132,12 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         ControlCmd::Wake { reply_tx } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
+        ControlCmd::PersistSave { reply_tx, .. } => {
+            let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
+        }
+        ControlCmd::PersistRestoreAll { reply_tx, .. } => {
+            let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
+        }
         ControlCmd::Embed { reply_tx, .. } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
@@ -251,6 +175,20 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                     sleeping: false,
                     wake_s: 0.0,
                 }));
+            }
+            ControlCmd::PersistSave { request, reply_tx } => {
+                if let Some((_, old_tx)) = pending.persist.replace((request, reply_tx)) {
+                    let _ = old_tx.send(Err(anyhow::anyhow!(
+                        "superseded by newer persist save request"
+                    )));
+                }
+            }
+            ControlCmd::PersistRestoreAll { request, reply_tx } => {
+                if let Some((_, old_tx)) = pending.restore.replace((request, reply_tx)) {
+                    let _ = old_tx.send(Err(anyhow::anyhow!(
+                        "superseded by newer persist restore request"
+                    )));
+                }
             }
             ControlCmd::Embed {
                 token_seqs,
@@ -656,6 +594,16 @@ pub(super) fn run_sleeping_iteration(
                 let rem = shared.last_remaining_vram_bytes.load(Ordering::Acquire);
                 let _ = reply_tx.send(Ok(sleep_report(freed, rem)));
             }
+            ControlCmd::PersistSave { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(anyhow::anyhow!(
+                    "engine is currently sleeping (GPU weights released)"
+                )));
+            }
+            ControlCmd::PersistRestoreAll { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(anyhow::anyhow!(
+                    "engine is currently sleeping (GPU weights released)"
+                )));
+            }
             ControlCmd::Embed { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(anyhow::anyhow!(SLEEPING_ERR)));
             }
@@ -724,6 +672,21 @@ pub(super) fn process_awake_controls(
             let _ = embed_req.reply_tx.send(res);
             metrics.dirty = true;
         }
+    }
+
+    if drain_persist_pending(
+        shared,
+        scheduler,
+        pending_controls,
+        worker_txs,
+        worker_done_rxs,
+    ) {
+        return true;
+    }
+
+    // RESTOREALL is startup-only: unlike SAVEALL it needs no drain gate (see the driver).
+    if drain_persist_restore_pending(pending_controls, scheduler, worker_txs, worker_done_rxs) {
+        metrics.dirty = true;
     }
 
     if let Some((deadline, _)) = pending_controls.sleep.as_ref() {

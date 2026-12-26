@@ -9,6 +9,7 @@
 pub mod attention;
 pub mod av_vae;
 pub mod comm;
+pub mod disk;
 pub mod host;
 pub mod linear;
 pub mod lm_head;
@@ -24,6 +25,7 @@ pub mod tensor;
 pub mod vision;
 
 pub use comm::{DirectPushMailbox, P2pLlHandle};
+pub use disk::available_disk_bytes;
 pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;

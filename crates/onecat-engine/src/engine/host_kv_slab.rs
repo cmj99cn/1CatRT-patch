@@ -246,6 +246,10 @@ impl SchedulerRebuildConfig {
         if let Some(ref lane_plan) = self.prefill_lane {
             scheduler = scheduler.with_prefill_lane(lane_plan.clone());
         }
+        // Persist payload layout (prefix-cache persist): the save-side snapshot reads these
+        // back off the scheduler to size L1/L2 entry payloads.
+        scheduler.kv_host_bytes_per_block = kv_host_bytes_per_block;
+        scheduler.gdn_host_bytes_per_slot = gdn_host_bytes_per_slot;
         scheduler
     }
 }
@@ -348,7 +352,7 @@ pub(super) fn effective_prefix_hicache_bytes(
 
 /// Host buffer for one L2 HiCache GDN/SWA state snapshot: prefers pinned RAM and degrades
 /// gracefully to pageable host RAM if mid-inference `cudaHostAlloc` hits `RLIMIT_MEMLOCK`.
-enum HostSlotBuf {
+pub(super) enum HostSlotBuf {
     Pinned(PinnedBuf<u8>),
     Pageable(Vec<u8>),
 }
@@ -370,8 +374,19 @@ impl HostSlotBuf {
         }
     }
 
+    /// Read-only host bytes view (persist SAVEALL reads restored/evicted GDN snapshots with
+    /// zero copy; pinned and pageable backing are indistinguishable to the reader).
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned(b) => b.as_slice(),
+            Self::Pageable(v) => v,
+        }
+    }
+
+    /// Mutable host bytes view (persist RESTOREALL fills restored GDN snapshots in place).
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             Self::Pinned(b) => b,
             Self::Pageable(v) => v,
@@ -381,15 +396,17 @@ impl HostSlotBuf {
 
 /// Per-rank pinned CPU host slab & dedicated async DMA stream for batched `page_first` L2 HiCache.
 pub(super) struct RankHiCacheHost {
-    kv_slab: Arc<PinnedBuf<u8>>,
-    kv_block_bytes: usize,
+    // Persist (engine::persist) reads L2 slot bytes straight from the pinned slab: widening
+    // these three fields lets the SAVEALL copy helpers live with the rest of persist.
+    pub(super) kv_slab: Arc<PinnedBuf<u8>>,
+    pub(super) kv_block_bytes: usize,
     max_slots: usize,
     gdn_slot_bytes: usize,
     max_gdn_host_bufs: usize,
     replica_group_size: usize,
     is_replica_leader: bool,
     slot_hashes: HashMap<usize, u64>,
-    gdn_bufs: HashMap<usize, HostSlotBuf>,
+    pub(super) gdn_bufs: HashMap<usize, HostSlotBuf>,
     gdn_buf_order: VecDeque<usize>,
     gdn_free_bufs: Vec<HostSlotBuf>,
     dma_stream: Stream,
@@ -509,7 +526,7 @@ impl RankHiCacheHost {
         }
     }
 
-    fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut HostSlotBuf> {
+    pub(super) fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut HostSlotBuf> {
         if !self.gdn_bufs.contains_key(&l2_slot_id) {
             if self.gdn_bufs.len() >= self.max_gdn_host_bufs {
                 while let Some(oldest_slot) = self.gdn_buf_order.pop_front() {

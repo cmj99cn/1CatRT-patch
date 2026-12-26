@@ -4,11 +4,13 @@
 
 pub mod backing;
 pub mod block_pool;
+mod block_pool_persist;
 pub mod dp_radix;
 pub mod hicache;
 mod hicache_pool;
 pub mod l3_nvme;
 mod pd_reserve;
+pub mod persist;
 mod prefix_policy;
 pub mod prefix_state;
 pub mod ssm_pool;
@@ -28,9 +30,9 @@ pub use hicache::{
 pub use l3_nvme::{L3NvmeDemoteOp, L3NvmeKvCache, L3NvmeMetrics, L3NvmePromoteOp};
 pub use pd_reserve::RemoteReserveResult;
 pub use prefix_state::{
-    CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixCacheStats, RadixEvictionPolicy,
-    SparseCheckpointPolicy,
+    CheckpointRecord, CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics,
+    HybridCheckpointLevel, HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixCacheStats,
+    RadixEvictionPolicy, SparseCheckpointPolicy,
 };
 pub use ssm_pool::GdnStatePool;
 pub use state_tier::{

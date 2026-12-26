@@ -169,6 +169,21 @@ impl BenchPrefixMode {
     }
 }
 
+/// `--prefix-cache-persist*` flag group (flattened into `plan` and `serve`). Boxed inside
+/// the variants so the `Commands` enum stays within clippy's `large_enum_variant` budget.
+#[derive(Args, Debug)]
+pub(crate) struct PersistCliArgs {
+    /// 前缀缓存持久化目录（默认关闭；优雅关闭时写一次、启动时读一次；目录必须持久（拒绝 /tmp））。
+    #[arg(long, value_name = "DIR")]
+    pub(crate) prefix_cache_persist: Option<PathBuf>,
+    /// 前缀缓存持久化优雅关闭写盘超时秒数（默认 60）。
+    #[arg(long, value_name = "N", default_value_t = 60)]
+    pub(crate) prefix_cache_persist_timeout_secs: u64,
+    /// 前缀缓存持久化启动恢复时限秒数（默认 5）。
+    #[arg(long, value_name = "N", default_value_t = 5)]
+    pub(crate) prefix_cache_persist_restore_limit_secs: u64,
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
     /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
@@ -232,6 +247,8 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
+        #[command(flatten)]
+        persist: Box<PersistCliArgs>,
         #[arg(long)]
         no_strict: bool,
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
@@ -521,6 +538,8 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
+        #[command(flatten)]
+        persist: Box<PersistCliArgs>,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]

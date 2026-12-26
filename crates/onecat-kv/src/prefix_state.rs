@@ -26,6 +26,7 @@ const SESSION_SOFT_PROTECT_TURNS: usize = 2;
 /// prefix hits restore BOTH paged KV blocks and recurrent/SWA state bit-for-bit.
 pub struct HybridPrefixCache {
     free_gdn_slots: VecDeque<i32>,
+    gdn_slot_start: i32,
     gdn_slot_capacity: usize,
     periodic_reserve: usize,
     default_periodic_reserve: usize,
@@ -78,6 +79,7 @@ impl HybridPrefixCache {
         };
         Self {
             free_gdn_slots,
+            gdn_slot_start,
             gdn_slot_capacity: gdn_checkpoint_slots,
             periodic_reserve,
             default_periodic_reserve: periodic_reserve,
@@ -1034,6 +1036,10 @@ impl HybridPrefixCache {
         Some(removed.state)
     }
 }
+
+#[path = "prefix_state_persist.rs"]
+mod persist_sidecar;
+pub use self::persist_sidecar::CheckpointRecord;
 
 #[cfg(test)]
 #[path = "prefix_state_tests.rs"]
