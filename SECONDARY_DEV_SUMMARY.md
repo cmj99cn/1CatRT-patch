@@ -1,8 +1,8 @@
 # 1CatRT 二开总结（Secondary Development Summary）
 
 > **仓库** `cmj99cn/1CatRT-patch` · **分支** `feat/prefix-cache-persist-v2.1` · **基线** `v2.1.0`（`6a24bfa2`）
-> **规模** 52 commits / 81 files / +15,188 −385
-> **提交构成** feat×14 · fix×13 · docs×13 · test×9 · chore×1
+> **规模** 52 commits / 81 files / +15,188 −385（另有 2026-12-28 生产故障修复 1 commit）
+> **提交构成** feat×14 · fix×13 · docs×13 · test×9 · chore×1（修复提交另计）
 > **改动重心** `onecat-kv`(21) · `onecat-engine`(11) · `tools/v2`(6) · `onecat-cli`(5) · `onecat-serve`(4)
 
 ---
@@ -140,20 +140,60 @@
 
 ---
 
-## 8. 附录
+## 8. 9001 生产故障复盘与修复（2026-12-28）
 
-### 8.1 提交统计
+### 8.1 故障现象
+
+Qwen4-35B-A3B 9001 服务在 2026-12-28 多次自行退出（本地时间 11:09 / 11:57 / 12:01 / 12:10 / 13:23）。每次崩溃都紧跟在一条 `POST /v1/chat/completions` 200 响应之后，日志顺序固定为：
+
+```text
+persist: startup restore failed; serving cold (archive files kept) error=persist restoreall timed out after 32s ...
+persist: restoreall aborted (archive files kept) error=persist restoreall exceeded its deadline ...
+...
+rank 0 worker channel closed or unexpected variant rank=0
+inference coordinator exited unexpectedly; draining for supervisor restart
+Error: inference coordinator exited unexpectedly
+```
+
+进程无 SIGTERM，日志与 dmesg 无 CUDA / OOM / Xid / panic 记录。
+
+### 8.2 根因
+
+- 启动恢复（RESTOREALL）在整体 deadline 中止时，按设计不 drain 各 rank worker 尚未返回的迟到回复；但 worker 仍会继续完成已排队的 `WorkerCmd::PersistRestore`，稍后把 `WorkerResult::PersistRestored` 写回 rank 的 `done_rx`。
+- 服务已经 `serving cold` 后，第一条长 prompt（`num_tokens >= 512`）进入 cancel-gate prefill 等待路径 `recv_rank0_tokens_with_adoption`，从 rank 0 的 `done_rx` 读到排队的 `PersistRestored`，落入 `Ok(Ok(_))` 分支，被当作异常 variant 致命退出 coordinator。
+- 同一类迟到 `PersistRestored` 还会在优雅关闭的 SAVEALL 路径被当成 `unexpected WorkerResult variant from rank 0 during PersistSave`，导致 shutdown save 失败（12-26 日志已出现）。
+
+### 8.3 修正办法
+
+修复提交：`8dbc7bdc52 fix(engine): discard stale persist worker replies`
+
+- 在所有非 persist 命令的 rank 回复接收点过滤遗留的 persist 回复（`PersistRestored` / `PersistSaved`）：新增 `types::is_persist_worker_result` / `types::recv_worker_reply`，覆盖 `single_node_acks`（token/ack）、`single_node_control`（sleep/wake/embed）、`single_node_dispatch`（cancel-gate prefill 与 MTP round）、`lane_boot`（DrainPrimary / SyncTieredKv）。
+- SAVEALL 回复循环跳过迟到的 `PersistRestored`，避免旧恢复回复污染后续保存；不阻塞等待恢复，不删除存档文件。
+- 回归测试：`single_node_dispatch_tests.rs` 覆盖 cancel-gate prefill 等待与 rank0 token 接收，`persist_stale_reply_tests.rs` 覆盖 SAVEALL 前残留恢复回复。
+
+### 8.4 验证与运维处置
+
+- `cargo test --workspace --locked`：1440 passed / 0 failed（新增 3 个回归测试）；`clippy -D warnings`、`fmt --check`、hygiene `--all --strict-fmt` / `--check-elf`、`shellcheck`、`audit-ptx --strict` 全部通过；release 重建成功。
+- 9001 重新启动后验证普通 chat、SSE 流式与 3515-token 长 prefill 请求均返回 200，`/health` 正常，无新的 `unexpected variant` / coordinator 退出。
+- 注意：persist fingerprint 包含可执行文件与 backend 库字节，重新编译后旧存档条目会因 `Config` 指纹不匹配被跳过；本次已删除旧 `/home/cmj/1catrt-qwen4-prod-cache` 的 31 个失效缓存文件，释放约 43 GiB。服务当前冷启动运行，下次优雅停止时按新指纹重新写入有效缓存。
+
+---
+
+## 9. 附录
+
+### 9.1 提交统计
 
 - 52 commits over `v2.1.0`：feat×14 / fix×13 / docs×13 / test×9 / chore×1。
 - 81 files changed，+15,188 / −385。
+- 2026-12-28 追加生产故障修复 1 commit：`8dbc7bdc52 fix(engine): discard stale persist worker replies`（详见 §8）。
 
-### 8.2 关键产物（仓库内）
+### 9.2 关键产物（仓库内）
 
 - 规格：`docs/superpowers/specs/2026-12-25-prefix-cache-persist-design.md`
 - 实测记录：`docs/design/prefix-cache-persist-measured-results.md`
 - 验收脚本：`tools/v2/prefix_cache_persist_e2e.sh`、`prefix_cache_persist_bug2_*.sh`、`prefix_cache_persist_bug2_tail_sweep.sh`
 
-### 8.3 附注：推送绕开方案
+### 9.3 附注：推送绕开方案
 
 完整历史直推在 GitHub 端报 `did not receive expected object`（本地 fsck 健康、该对象本地不存在，疑为基线 pack 与远端协商问题）。改用：从 origin 干净克隆基线 → `git bundle` 套用 52 提交（thin bundle 317 KB，校验通过）→ 从干净副本推送。
 
