@@ -240,6 +240,33 @@ pub(super) enum WorkerResult {
     },
 }
 
+/// True for rank replies belonging to a persist command. Once a startup restore or a shutdown
+/// save times out, the engine keeps serving (or tearing down) while a rank worker may still
+/// finish the abandoned job and send this reply late; waiters for other commands must discard it.
+pub(super) fn is_persist_worker_result(reply: &WorkerResult) -> bool {
+    matches!(
+        reply,
+        WorkerResult::PersistSaved { .. } | WorkerResult::PersistRestored { .. }
+    )
+}
+
+/// Blocking rank-reply receive that skips abandoned persist replies before returning the reply
+/// to the next non-persist command.
+pub(super) fn recv_worker_reply(
+    rx: &std_mpsc::Receiver<Result<WorkerResult>>,
+) -> std::result::Result<Result<WorkerResult>, std_mpsc::RecvError> {
+    loop {
+        let msg = rx.recv();
+        if let Ok(Ok(ref reply)) = msg
+            && is_persist_worker_result(reply)
+        {
+            tracing::warn!("discarding stale persist worker reply");
+            continue;
+        }
+        return msg;
+    }
+}
+
 pub(super) type EmbedReplyTx = std_mpsc::Sender<Result<Vec<(Vec<f32>, usize)>>>;
 
 pub(crate) enum ControlCmd {

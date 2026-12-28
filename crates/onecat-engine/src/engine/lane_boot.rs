@@ -16,7 +16,7 @@ use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 use super::lane_worker::{LaneRankBundle, LaneWorkerPool};
 use super::single_node_control::{PendingAck, drain_pending_acks};
 use super::single_node_dispatch::flush_deferred_sync;
-use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult};
+use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult, recv_worker_reply};
 
 type LaneRunnersRes = Result<Option<Vec<Box<dyn PrefillLaneRunner>>>>;
 
@@ -474,7 +474,7 @@ fn drain_primary_before_lane(ctx: &mut LanePumpCtx<'_>) -> bool {
         }
     }
     for (rank, rx) in ctx.worker_done_rxs.iter().enumerate() {
-        match rx.recv() {
+        match recv_worker_reply(rx) {
             Ok(Ok(WorkerResult::Synced)) => {}
             Ok(Err(e)) => {
                 error!(rank, error = %e, "DrainPrimary failed on rank worker");
@@ -520,7 +520,7 @@ fn sync_tiered_kv_before_lane(
         }
     }
     for (rank, rx) in ctx.worker_done_rxs.iter().enumerate() {
-        match rx.recv() {
+        match recv_worker_reply(rx) {
             Ok(Ok(WorkerResult::Synced)) => {}
             Ok(Err(e)) => {
                 error!(rank, error = %e, "SyncTieredKv failed on rank worker");

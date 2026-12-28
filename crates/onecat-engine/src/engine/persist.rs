@@ -472,34 +472,50 @@ pub(super) fn save_all_from_snapshot(
     let mut bytes_by_hash: HashMap<u64, u64> = HashMap::new();
     let mut first_reason: HashMap<u64, SkipReason> = HashMap::new();
     for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        let remaining = request.deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(remaining) {
-            Ok(Ok(WorkerResult::PersistSaved {
-                written,
-                skipped: rank_skips,
-            })) => {
-                let mut ok = HashSet::new();
-                for (hash, bytes) in written {
-                    ok.insert(hash);
-                    *bytes_by_hash.entry(hash).or_insert(0) += bytes;
+        loop {
+            let remaining = request.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "persist saveall timed out after {}s waiting for rank {rank}",
+                    t0.elapsed().as_secs()
+                );
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(WorkerResult::PersistSaved {
+                    written,
+                    skipped: rank_skips,
+                })) => {
+                    let mut ok = HashSet::new();
+                    for (hash, bytes) in written {
+                        ok.insert(hash);
+                        *bytes_by_hash.entry(hash).or_insert(0) += bytes;
+                    }
+                    for (hash, reason) in rank_skips {
+                        first_reason.entry(hash).or_insert(reason);
+                    }
+                    per_rank.push(ok);
+                    break;
                 }
-                for (hash, reason) in rank_skips {
-                    first_reason.entry(hash).or_insert(reason);
+                Ok(Ok(WorkerResult::PersistRestored { .. })) => {
+                    warn!(
+                        rank,
+                        "persist: saveall discarded stale restore worker reply"
+                    );
                 }
-                per_rank.push(ok);
+                Ok(Ok(_)) => {
+                    bail!("unexpected WorkerResult variant from rank {rank} during PersistSave")
+                }
+                Ok(Err(err)) => {
+                    // Whole-rank failure (e.g. staging allocation): every dispatched entry fails.
+                    error!(rank, error = %err, "persist: saveall rank failed, skipping all its entries");
+                    per_rank.push(HashSet::new());
+                    break;
+                }
+                Err(_) => bail!(
+                    "persist saveall timed out after {}s waiting for rank {rank}",
+                    t0.elapsed().as_secs()
+                ),
             }
-            Ok(Ok(_)) => {
-                bail!("unexpected WorkerResult variant from rank {rank} during PersistSave")
-            }
-            Ok(Err(err)) => {
-                // Whole-rank failure (e.g. staging allocation): every dispatched entry fails.
-                error!(rank, error = %err, "persist: saveall rank failed, skipping all its entries");
-                per_rank.push(HashSet::new());
-            }
-            Err(_) => bail!(
-                "persist saveall timed out after {}s waiting for rank {rank}",
-                t0.elapsed().as_secs()
-            ),
         }
     }
 
@@ -614,6 +630,10 @@ mod adaptive_tests;
 #[cfg(test)]
 #[path = "persist_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "persist_stale_reply_tests.rs"]
+mod stale_reply_tests;
 
 // Restore-side (RESTOREALL) orchestration tests; test-only mount, the orchestration itself
 // lives in `persist_restore.rs` (persist.rs stays save-only per the task 10B file budget rule).

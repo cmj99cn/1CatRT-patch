@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for predictive MTP wake pacing, block-table recycling, and sync elision.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
 
 use onecat_models::MtpRoundInput;
@@ -116,6 +116,91 @@ fn round_wake_pacer_learns_snaps_and_wakes_immediately_on_early_arrival() {
 
     pacer.reset();
     assert_eq!(pacer.samples, 0);
+}
+
+#[test]
+fn stale_persist_reply_is_discarded_by_rank0_token_receive() {
+    let (done_tx, done_rx) = std_mpsc::channel::<Result<WorkerResult>>();
+    done_tx
+        .send(Ok(WorkerResult::PersistRestored {
+            done: vec![(1, 2)],
+            skipped: Vec::new(),
+        }))
+        .unwrap();
+    done_tx
+        .send(Ok(WorkerResult::PersistSaved {
+            written: vec![(3, 4)],
+            skipped: Vec::new(),
+        }))
+        .unwrap();
+    done_tx
+        .send(Ok(WorkerResult::Tokens {
+            tokens: vec![42],
+            logprobs: None,
+            lookahead_launched: false,
+        }))
+        .unwrap();
+    let Some(Some((tokens, logprobs, lookahead_launched))) = recv_rank0_tokens(&done_rx) else {
+        panic!("stale persist replies must be discarded before the step reply");
+    };
+    assert_eq!(tokens, vec![42]);
+    assert!(logprobs.is_none());
+    assert!(!lookahead_launched);
+}
+
+#[test]
+fn stale_persist_reply_is_discarded_by_prefill_cancel_wait() {
+    let shared = Arc::new(SharedState::new(EngineStats::default()));
+    let sched_cfg = test_mtp_sched_cfg();
+    let mut sched = sched_cfg.build(64, 32, 0, 33, 2, 4, 0, 0);
+    let (tx, _rx) = tokio_mpsc::unbounded_channel();
+    sched.enqueue(GenerateRequest {
+        lora_adapter: None,
+        id: 7,
+        prompt_tokens: vec![1, 2, 3, 4],
+        vision_images: Vec::new(),
+        mrope_positions: None,
+        mrope_position_delta: 0,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 1,
+            ..SamplingParams::default()
+        },
+        token_mask: None,
+        prefix_leader_id: None,
+        cancel: CancellationToken::new(),
+        tx,
+    });
+    let Some(ScheduledWork::Standard(scheduled)) = sched.schedule_next() else {
+        panic!("expected a standard prefill step");
+    };
+    let (done_tx, done_rx) = std_mpsc::channel::<Result<WorkerResult>>();
+    done_tx
+        .send(Ok(WorkerResult::PersistRestored {
+            done: Vec::new(),
+            skipped: Vec::new(),
+        }))
+        .unwrap();
+    done_tx
+        .send(Ok(WorkerResult::Tokens {
+            tokens: vec![9],
+            logprobs: None,
+            lookahead_launched: false,
+        }))
+        .unwrap();
+    let gate_flag = Arc::new(AtomicBool::new(false));
+    let reply = recv_rank0_tokens_with_adoption(
+        &done_rx,
+        &scheduled,
+        Some(&gate_flag),
+        &sched,
+        &shared,
+        false,
+    );
+    let Some(Some((tokens, _, _))) = reply else {
+        panic!("cancellable prefill wait must survive a stale persist reply");
+    };
+    assert_eq!(tokens, vec![9]);
 }
 
 #[test]

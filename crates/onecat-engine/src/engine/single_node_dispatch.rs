@@ -11,7 +11,7 @@ use anyhow::Result;
 use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpSyncInput, SpecGpuTiming, StepCancelGate};
 #[cfg(test)]
 use tokenizers::Tokenizer;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledStep, ScheduledWork};
@@ -21,7 +21,7 @@ use super::lane_boot::MainStreamDirty;
 use super::single_node_control::{PendingAck, Rank0TokenReply, recv_rank0_tokens};
 use super::types::{
     BtRecyclePool, LookaheadPlan, LoopMetrics, MtpRoundDispatch, SchedulerRebuildConfig,
-    SharedState, StepDispatch, WorkerCmd, WorkerResult,
+    SharedState, StepDispatch, WorkerCmd, WorkerResult, is_persist_worker_result,
 };
 
 const PREFILL_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -236,6 +236,12 @@ pub(super) fn recv_rank0_tokens_with_adoption(
                 lookahead_launched,
             })) => return Some(Some((tokens, logprobs, lookahead_launched))),
             Ok(Ok(WorkerResult::Aborted)) => return Some(None),
+            Ok(Ok(ref reply)) if is_persist_worker_result(reply) => {
+                warn!(
+                    rank = 0,
+                    "discarding stale persist reply while waiting for prefill"
+                );
+            }
             Ok(Err(e)) => {
                 error!(rank = 0, error = %e, "rank 0 worker step execution failed");
                 return None;
@@ -604,41 +610,50 @@ pub(super) fn recv_rank0_mtp_round_paced(
     pacer: &RoundWakePacer,
     started_at: Instant,
 ) -> Option<Rank0MtpReply> {
-    let elapsed_us = started_at.elapsed().as_micros() as u64;
-    match pacer.recv_paced(rx, elapsed_us, false) {
-        Ok(Ok(WorkerResult::MtpRound {
-            drafts,
-            verify,
-            accepted_counts,
-            logprobs,
-            gpu_timing,
-            sync_launched_in_round,
-        })) => Some(Rank0MtpReply {
-            drafts,
-            verify,
-            accepted_counts,
-            logprobs,
-            gpu_timing,
-            sync_launched_in_round,
-        }),
-        Ok(Err(e)) => {
-            error!(rank = 0, error = %e, "rank 0 worker MTP round failed");
-            None
+    loop {
+        let elapsed_us = started_at.elapsed().as_micros() as u64;
+        let reply = pacer.recv_paced(rx, elapsed_us, false);
+        if let Ok(Ok(ref r)) = reply
+            && is_persist_worker_result(r)
+        {
+            warn!(rank = 0, "discarding stale persist reply during MTP round");
+            continue;
         }
-        Ok(Ok(_)) => {
-            error!(
-                rank = 0,
-                "rank 0 worker returned unexpected variant for MTP round"
-            );
-            None
-        }
-        Err(_) => {
-            error!(
-                rank = 0,
-                "rank 0 worker channel disconnected during MTP round"
-            );
-            None
-        }
+        return match reply {
+            Ok(Ok(WorkerResult::MtpRound {
+                drafts,
+                verify,
+                accepted_counts,
+                logprobs,
+                gpu_timing,
+                sync_launched_in_round,
+            })) => Some(Rank0MtpReply {
+                drafts,
+                verify,
+                accepted_counts,
+                logprobs,
+                gpu_timing,
+                sync_launched_in_round,
+            }),
+            Ok(Err(e)) => {
+                error!(rank = 0, error = %e, "rank 0 worker MTP round failed");
+                None
+            }
+            Ok(Ok(_)) => {
+                error!(
+                    rank = 0,
+                    "rank 0 worker returned unexpected variant for MTP round"
+                );
+                None
+            }
+            Err(_) => {
+                error!(
+                    rank = 0,
+                    "rank 0 worker channel disconnected during MTP round"
+                );
+                None
+            }
+        };
     }
 }
 

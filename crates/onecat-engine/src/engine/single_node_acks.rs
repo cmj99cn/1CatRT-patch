@@ -13,7 +13,7 @@ use tracing::error;
 use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, ScheduledStep};
 
-use super::types::WorkerResult;
+use super::types::{WorkerResult, recv_worker_reply};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PendingAck {
@@ -59,7 +59,7 @@ pub(super) type Rank0TokenReply = (Vec<i32>, Option<Vec<Option<TokenLogprobInfo>
 pub(super) fn recv_rank0_tokens(
     rx: &std_mpsc::Receiver<Result<WorkerResult>>,
 ) -> Option<Option<Rank0TokenReply>> {
-    match rx.recv() {
+    match recv_worker_reply(rx) {
         Ok(Ok(WorkerResult::Tokens {
             tokens,
             logprobs,
@@ -89,7 +89,7 @@ pub(super) fn drain_pending_acks(
         };
         let mut failed = false;
         for (rank, rx) in worker_done_rxs.iter().enumerate().skip(skip) {
-            let ok = match rx.recv() {
+            let ok = match recv_worker_reply(rx) {
                 Ok(Ok(ref r)) => match ack {
                     PendingAck::StandardTail => {
                         matches!(r, WorkerResult::Tokens { .. } | WorkerResult::Aborted)

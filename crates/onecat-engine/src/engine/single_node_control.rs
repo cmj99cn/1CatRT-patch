@@ -27,7 +27,7 @@ use super::single_node_persist::{
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
     SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
-    reject_incoming_fast, take_control_cmd,
+    recv_worker_reply, reject_incoming_fast, take_control_cmd,
 };
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
@@ -222,7 +222,7 @@ pub(super) fn execute_sleep_workers(
     let mut total_freed = 0u64;
     let mut total_remaining = 0u64;
     for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        match rx.recv() {
+        match recv_worker_reply(rx) {
             Ok(Ok(WorkerResult::Slept {
                 freed_vram_bytes,
                 remaining_vram_bytes,
@@ -253,7 +253,7 @@ pub(super) fn execute_wake_workers(
     let mut reports = Vec::with_capacity(worker_done_rxs.len());
     let mut failure = None;
     for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        let err = match rx.recv() {
+        let err = match recv_worker_reply(rx) {
             Ok(Ok(WorkerResult::Woken(rep))) => {
                 reports.push(*rep);
                 continue;
@@ -450,7 +450,7 @@ pub(super) fn execute_embed_request(
                 let mut rank0_hidden: Option<Option<Vec<f32>>> = None;
                 let mut first_err: Option<anyhow::Error> = None;
                 for (rank, rx) in worker_done_rxs.iter().enumerate() {
-                    let err = match rx.recv() {
+                    let err = match recv_worker_reply(rx) {
                         Ok(Ok(WorkerResult::EmbedHidden(opt))) => {
                             if rank == 0 {
                                 rank0_hidden = Some(opt);
